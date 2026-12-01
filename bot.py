@@ -2129,8 +2129,8 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
         atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
         context = wiki_page_write_context(title)
         if title == COPYVIO_TITLE:
-            current = _revision_content_for_diff(context["revid"]) if context["exists"] else ""
-            if context["exists"] and not current:
+            current = _revision_content_for_diff(context["revid"], missing=None) if context["exists"] else ""
+            if context["exists"] and current is None:
                 # Treat an unreadable base as an error rather than replacing editor content.
                 raise RuntimeError("Base da página de suspeitas de cópia indisponível")
             wikitext = copyvio_merge_page(current, wikitext)
@@ -2255,7 +2255,7 @@ def process_wiki_write_queue_once():
             state["write_failures"] = [x for x in state.get("write_failures", []) if isinstance(x, (int, float)) and time.time() - x <= 86400][-99:] + [time.time()]
             atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             # Notificação única da primeira falha, persistente entre reinícios.
-            if not state.get("first_error_notified"):
+            if queued_item.get("title") != COPYVIO_TITLE and not state.get("first_error_notified"):
                 state = load_json(WIKI_WRITE_QUEUE_FILE, state)
                 if not state.get("first_error_notified"):
                     state["first_error_notified"] = True
@@ -10376,15 +10376,14 @@ def get_new_revision_content(revision_id):
         return {"added": "", "removed": ""}
 
 
-def _revision_content_for_diff(revision_id):
+def _revision_content_for_diff(revision_id, *, missing=""):
     """Obtém wikitext de uma revisão para fallback da comparação."""
     response = requests.get(WIKIPEDIA_API, params={"action":"query","format":"json","formatversion":2,"prop":"revisions","revids":int(revision_id),"rvprop":"content","rvslots":"main"}, headers=HEADERS, timeout=30)
     response.raise_for_status()
     pages = response.json().get("query", {}).get("pages", [])
-    if not pages: return ""
-    revisions = pages[0].get("revisions", [])
-    if not revisions: return ""
-    return str(revisions[0].get("slots", {}).get("main", {}).get("content", "") or "")
+    revisions = pages[0].get("revisions", []) if pages else []
+    content = revisions[0].get("slots", {}).get("main", {}).get("content") if revisions else None
+    return content if isinstance(content, str) else missing
 
 
 def _content_diff_fallback(old_revision, new_revision):
@@ -12636,7 +12635,7 @@ def copyvio_brave_search(sentence, state):
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     budget = state.setdefault("budget", {})
     if budget.get("month") != month:
-        budget.update(month=month, used=0)
+        budget.update(month=month, used=0, first_success=False)
     if budget["used"] >= 1000:
         return []
     budget["used"] += 1
@@ -12646,8 +12645,11 @@ def copyvio_brave_search(sentence, state):
                             params={"q": '"' + " ".join(copyvio_tokens(sentence)[:18]) + '"',
                                     "search_lang": "pt", "count": 3}, timeout=12)
     if response.status_code != 200:
-        print("🔎 Brave Search: HTTP", response.status_code)
+        print("🔎 Brave Search: HTTP", response.status_code, flush=True)
         return []
+    if not budget.get("first_success"):
+        print("🔎 Brave Search: primeira consulta bem-sucedida.", flush=True)
+        budget["first_success"] = True
     return [item.get("url", "") for item in response.json().get("web", {}).get("results", [])]
 
 
@@ -12784,6 +12786,12 @@ def copyvio_merge_page(current, update):
         current = ("__TOC__\n"
                    "Suspeitas de cópia detectadas em artigos. Confira o diff, a fonte, a atribuição e a licença. "
                    "Para avaliar, edite a seção do cartão e registre o resultado, a justificativa e a assinatura.\n")
+    marker = "<!-- copyvio-monitor -->"
+    if marker not in current:
+        current = (
+            marker + "\nEsta página reúne suspeitas de cópia sinalizadas "
+            "pelo TelesGramBot para avaliação editorial.\n\n" + current
+        )
     incoming = {match[1]: match[0] for match in COPYVIO_MARKER.finditer(update)}
     present = set()
 
@@ -12803,7 +12811,11 @@ def copyvio_merge_page(current, update):
 
 def copyvio_worker():
     if not COPYVIO_BRAVE_KEY or COPYVIO_MODE not in {"shadow", "publish"}:
+        reason = "chave Brave ausente no job" if not COPYVIO_BRAVE_KEY else "modo inválido ou desativado"
+        print("🔎 Suspeitas de cópia desativadas:", reason, flush=True)
         return
+    print("🔎 Monitor de suspeitas de cópia iniciado. Modo:", COPYVIO_MODE, flush=True)
+    next_report = time.monotonic() + 900
     state = load_json(COPYVIO_STATE_FILE, {})
     records = state.setdefault("records", {})
     processed = state.setdefault("processed", {})
@@ -12837,9 +12849,15 @@ def copyvio_worker():
                     for record in batch:
                         if copyvio_update_status(record):
                             atomic_write_json(COPYVIO_STATE_FILE, state)
-            if COPYVIO_MODE == "publish" and records and time.monotonic() >= next_publish:
+            if time.monotonic() >= next_report:
+                next_report = time.monotonic() + 900
+                print("🔎 Monitor de suspeitas de cópia:",
+                      len(processed), "revisões examinadas na triagem |",
+                      state.get("budget", {}).get("used", 0), "consultas no mês UTC |",
+                      len(records), "suspeitas registradas", flush=True)
+            if COPYVIO_MODE == "publish" and time.monotonic() >= next_publish:
                 next_publish = time.monotonic() + 30
-                queue_wiki_edit(COPYVIO_TITLE, "\n\n".join(map(copyvio_card, records.values())),
+                queue_wiki_edit(COPYVIO_TITLE, "\n\n".join(map(copyvio_card, records.values())) or "<!-- copyvio startup -->",
                                 "Atualizando cartões de suspeita de cópia")
         except Exception as error:
             # Avoid exposing search phrases, URLs, or credentials in error logs.
