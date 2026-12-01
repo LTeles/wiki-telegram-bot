@@ -13,6 +13,8 @@ import math
 import base64
 import hashlib
 import fcntl
+import socket
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from datetime import datetime, timezone, timedelta
@@ -22,6 +24,8 @@ from urllib.parse import quote, parse_qs, urlparse, urlencode
 from zoneinfo import ZoneInfo
 
 import requests
+import urllib3
+from urllib.parse import urljoin
 from sseclient import SSEClient
 
 DATA_DIR = os.environ.get("TOOL_DATA_DIR", "/data")
@@ -1907,6 +1911,7 @@ def wiki_page_exists(title):
 def wiki_creation_allowed(title):
     return WIKI_CREATE_ENABLED and (
         title in (WIKI_STATUS_TITLE, WIKI_STATISTICS_TITLE, WIKI_ADJUSTMENTS_TITLE, WIKI_PATTERN_TITLE)
+        or title == COPYVIO_TITLE
         or wiki_report_creation_allowed(title)
         or wiki_high_risk_title_is_allowed(title)
     )
@@ -2123,6 +2128,12 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
             state["last_attempt"] = reserved_at
         atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
         context = wiki_page_write_context(title)
+        if title == COPYVIO_TITLE:
+            current = _revision_content_for_diff(context["revid"]) if context["exists"] else ""
+            if context["exists"] and not current:
+                # Treat an unreadable base as an error rather than replacing editor content.
+                raise RuntimeError("Base da página de suspeitas de cópia indisponível")
+            wikitext = copyvio_merge_page(current, wikitext)
         exists = context["exists"]
         create = not exists
         if create and not wiki_creation_allowed(title):
@@ -12452,6 +12463,389 @@ def format_message(change, result, cope_b=None):
 # WORKER DE ANÁLISE
 # =========================================================
 
+# Verificação de possíveis cópias em artigos.
+COPYVIO_TITLE = WIKI_ALLOWED_TITLE_PREFIX + "Suspeitas de cópia"
+COPYVIO_STATE_FILE = data_path("ptwiki_copyvio.json")
+COPYVIO_QUEUE = queue.Queue(maxsize=256)
+COPYVIO_BRAVE_KEY = os.environ.get("BRAVE_SEARCH_API_KEY", "").strip()
+COPYVIO_MODE = os.environ.get("PTWIKI_COPYVIO_MODE", "publish").strip().lower()
+COPYVIO_MARKER = re.compile(r"(?ms)^<!-- copyvio:(\d+) -->\n.*?^<!-- /copyvio:\1 -->$")
+
+
+def copyvio_tokens(text):
+    return re.findall(r"[^\W_]+", unicodedata.normalize("NFC", text).casefold())
+
+
+def copyvio_prose(text):
+    text = re.sub(r"<!--.*?-->|<ref\b[^>]*(?:/>|>.*?</ref\s*>)|<blockquote\b[^>]*>.*?</blockquote\s*>",
+                  " ", text, flags=re.I | re.S)
+    # Remove nested templates as well as ordinary templates.
+    while "{{" in text:
+        cleaned = re.sub(r"\{\{[^{}]*\}\}", " ", text)
+        if cleaned == text:
+            break
+        text = cleaned
+    text = re.sub(r'“[^”\n]+”|"[^"\n]+"', " ", text)
+    text = re.sub(r"\[\[(?:Ficheiro|Arquivo|Imagem|Categoria):[^\]]*\]\]", " ", text, flags=re.I)
+    text = re.sub(r"\[\[(?:[^\[\]|]+\|)?([^\[\]|]+)\]\]", r"\1", text)
+    text = re.sub(r"\[https?://\S+?\s+([^\]]+)\]", r"\1", text)
+    text = re.sub(r'https?://[^\s<>{}\[\]|"\']+', " ", text)
+    return re.sub(r"<[^>]*>|'{2,}", " ", html.unescape(text))
+
+
+def copyvio_additions(before, after):
+    old_lines = before.splitlines(keepends=True)
+    new_lines = after.splitlines(keepends=True)
+    additions = []
+    for op, a, b, c, d in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes():
+        if op == "insert":
+            additions.append("".join(new_lines[c:d]))
+        elif op == "replace":
+            old, new = "".join(old_lines[a:b]), "".join(new_lines[c:d])
+            # Compare words and punctuation, retaining original text and spacing.
+            old_parts = re.findall(r"\w+|[^\w\s]|\s+", old)
+            new_parts = re.findall(r"\w+|[^\w\s]|\s+", new)
+            for tag, _, _, start, end in difflib.SequenceMatcher(None, old_parts, new_parts).get_opcodes():
+                if tag in {"insert", "replace"}:
+                    additions.append("".join(new_parts[start:end]))
+    return additions
+
+
+def copyvio_url(value):
+    try:
+        url = urlparse(value)
+        host = (url.hostname or "").rstrip(".").encode("idna").decode("ascii").lower()
+        if (url.scheme not in {"http", "https"} or not host or url.username is not None
+                or url.port not in {None, 80 if url.scheme == "http" else 443}
+                or re.search(r'[\s<>{}\[\]|"\\]', value)
+                or any(host == domain or host.endswith("." + domain)
+                       for domain in ("wikipedia.org", "wikimedia.org", "wikiwand.com", "wikipedia-on-ipfs.org"))):
+            return None
+        return url, host
+    except (UnicodeError, ValueError):
+        return None
+
+
+class CopyvioHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.ignored = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"head", "script", "style", "nav", "footer", "noscript", "svg"}:
+            self.ignored.append(tag)
+        elif not self.ignored and tag in {"p", "div", "li", "br", "section", "article", "td"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if self.ignored and self.ignored[-1] == tag:
+            self.ignored.pop()
+
+    def handle_data(self, data):
+        if not self.ignored:
+            self.parts.append(data)
+
+
+def copyvio_fetch_source(value):
+    # Pin each connection to a resolved public address, including after redirects.
+    for _ in range(4):
+        validated = copyvio_url(value)
+        if not validated:
+            return ""
+        url, host = validated
+        port = 443 if url.scheme == "https" else 80
+        addresses = {record[4][0] for record in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+        if not addresses or any(not ipaddress.ip_address(address).is_global
+                                or ipaddress.ip_address(address).is_multicast for address in addresses):
+            return ""
+        address = sorted(addresses)[0]
+        if port == 443:
+            pool = urllib3.HTTPSConnectionPool(address, port, server_hostname=host,
+                                               assert_hostname=host, cert_reqs="CERT_REQUIRED")
+        else:
+            pool = urllib3.HTTPConnectionPool(address, port)
+        path = url.path or "/"
+        if url.query:
+            path += "?" + url.query
+        try:
+            response = pool.urlopen("GET", path, redirect=False, retries=False, preload_content=False,
+                                    timeout=urllib3.Timeout(connect=4, read=5),
+                                    headers={"Host": host, "User-Agent": "TelesGramBot/1.0 (pt.wikipedia.org/wiki/User:TelesGramBot)",
+                                             "Accept-Encoding": "identity"})
+            try:
+                if response.status in {301, 302, 303, 307, 308} and response.headers.get("Location"):
+                    value = urljoin(value, response.headers["Location"])
+                    continue
+                content_type = response.headers.get("Content-Type", "")
+                if response.status != 200 or not content_type.lower().startswith(("text/html", "text/plain", "application/xhtml+xml")):
+                    return ""
+                deadline = time.monotonic() + 8
+                chunks = []
+                for _ in range(32):
+                    chunk = response.read(32768, decode_content=False)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if time.monotonic() > deadline:
+                        return ""
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    return ""
+                charset = re.search(r"charset=([\w-]+)", content_type, re.I)
+                try:
+                    body = b"".join(chunks).decode(charset[1] if charset else "utf-8", errors="replace")
+                except LookupError:
+                    return ""
+                if content_type.lower().startswith("text/plain"):
+                    return body
+                parser = CopyvioHTML()
+                parser.feed(body)
+                return "".join(parser.parts)
+            finally:
+                response.close()
+        finally:
+            pool.close()
+    return ""
+
+
+def copyvio_sentences(text):
+    sentences = re.split(r"(?<=[.!?])\s+|\n+", text)
+    return sorted((part.strip() for part in sentences if len(set(copyvio_tokens(part))) >= 12),
+                  key=lambda part: len(set(copyvio_tokens(part))), reverse=True)
+
+
+def copyvio_match(prose, source, sentences):
+    target = " " + " ".join(copyvio_tokens(source)) + " "
+    words = copyvio_tokens(prose)
+    # Scan 40-word windows in the added prose; stop on the first confirmed match.
+    for index in range(len(words) - 39):
+        evidence = words[index:index + 40]
+        if " " + " ".join(evidence) + " " in target:
+            return [evidence]
+    matches = {}
+    for sentence in sentences:
+        tokens = tuple(copyvio_tokens(sentence))
+        if tokens not in matches and " " + " ".join(tokens) + " " in target:
+            matches[tokens] = list(tokens)
+            if len(matches) == 2:
+                return list(matches.values())
+    return []
+
+
+def copyvio_brave_search(sentence, state):
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    budget = state.setdefault("budget", {})
+    if budget.get("month") != month:
+        budget.update(month=month, used=0)
+    if budget["used"] >= 1000:
+        return []
+    budget["used"] += 1
+    atomic_write_json(COPYVIO_STATE_FILE, state)
+    response = requests.get("https://api.search.brave.com/res/v1/web/search",
+                            headers={"X-Subscription-Token": COPYVIO_BRAVE_KEY},
+                            params={"q": '"' + " ".join(copyvio_tokens(sentence)[:18]) + '"',
+                                    "search_lang": "pt", "count": 3}, timeout=12)
+    if response.status_code != 200:
+        print("🔎 Brave Search: HTTP", response.status_code)
+        return []
+    return [item.get("url", "") for item in response.json().get("web", {}).get("results", [])]
+
+
+def copyvio_candidate(change, state):
+    user = change.get("user", "")
+    if not user or is_wikipedia_admin(user) or get_ignored_user(user) or not should_evaluate_user(user):
+        return None
+    rev = change["revision"]
+    revision_id = int(rev["new"])
+    before = "" if change["type"] == "new" else _revision_content_for_diff(rev["old"])
+    after = _revision_content_for_diff(revision_id)
+    if not after or (change["type"] != "new" and not before and (change.get("length") or {}).get("old", 0)):
+        return None
+    additions = copyvio_additions(before, after)
+    byte_count = sum(len(part.encode("utf-8")) for part in additions)
+    if byte_count <= 3000:
+        return None
+    prose_parts = [copyvio_prose(part) for part in additions]
+    sentences = copyvio_sentences("\n".join(prose_parts))
+    if sum(len(copyvio_tokens(part)) for part in prose_parts) < 24:
+        return None
+    urls = re.compile(r'https?://[^\s<>{}\[\]|"\']+')
+    old_urls = set(urls.findall(before))
+    seen = set()
+
+    def compare(candidates):
+        for url in candidates:
+            if url in seen or not copyvio_url(url):
+                continue
+            seen.add(url)
+            try:
+                source = copyvio_fetch_source(url)
+            except (OSError, urllib3.exceptions.HTTPError, ValueError):
+                continue
+            if not source:
+                continue
+            for part in prose_parts:
+                evidence = copyvio_match(part, source, [])
+                if evidence:
+                    return url, evidence
+            evidence = copyvio_match("", source, sentences)
+            if evidence:
+                return url, evidence
+        return None
+
+    new_urls = list(dict.fromkeys(url for url in urls.findall(after) if url not in old_urls and copyvio_url(url)))
+    match = compare(new_urls[:2])
+    for sentence in sentences[:2]:
+        if match:
+            break
+        match = compare(copyvio_brave_search(sentence, state))
+    if not match:
+        return None
+    url, evidence = match
+    return {"revision": revision_id, "parent": int(rev.get("old") or 0),
+            "page": int(change.get("page_id") or 0), "title": change["title"], "user": user,
+            "time": int(change.get("timestamp") or time.time()), "bytes": byte_count,
+            "source": url, "evidence": evidence, "status": "Trecho sinalizado presente",
+            "status_revision": 0}
+
+
+def copyvio_update_status(record):
+    params = {"action": "query", "format": "json", "formatversion": 2, "prop": "revisions",
+              "rvprop": "ids|content|tags", "rvslots": "main", "rvlimit": 1}
+    params["pageids" if record["page"] else "titles"] = record["page"] or record["title"]
+    _, result = wikimedia_api_get(params)
+    if result.get("error"):
+        return False
+    pages = result.get("query", {}).get("pages", [])
+    if not pages:
+        return False
+    page = pages[0]
+    if "missing" in page or "invalid" in page:
+        deletion = get_latest_deletion_log(record["title"])
+        if not deletion or not deletion.get("timestamp"):
+            return False
+        if datetime.fromisoformat(deletion["timestamp"].replace("Z", "+00:00")).timestamp() < record["time"]:
+            return False
+        status, status_revision = "Artigo eliminado", 0
+    else:
+        revisions = page.get("revisions", [])
+        if not revisions:
+            return False
+        revision = revisions[0]
+        content = revision.get("slots", {}).get("main", {}).get("content")
+        if content is None:
+            return False
+        record["title"] = page.get("title") or record["title"]
+        target = " " + " ".join(copyvio_tokens(copyvio_prose(content))) + " "
+        windows = [words[index:index + 8] for words in record["evidence"]
+                   for index in range(len(words) - 7)]
+        present = sum(" " + " ".join(window) + " " in target for window in windows)
+        if present == len(windows):
+            status = ("Trecho reinserido" if record["status"] in
+                      {"Trecho removido", "Edição revertida", "Artigo eliminado", "Trecho parcialmente removido"}
+                      else record["status"])
+        elif present:
+            status = "Trecho parcialmente removido"
+        else:
+            reverted = (record["parent"] and content == _revision_content_for_diff(record["parent"])
+                        and revision["revid"] != record["revision"])
+            status = "Edição revertida" if reverted or record["status"] == "Edição revertida" else "Trecho removido"
+        status_revision = revision["revid"]
+    if status == record["status"]:
+        return False
+    record.update(status=status, status_revision=status_revision)
+    return True
+
+
+def copyvio_card(record):
+    revision = record["revision"]
+    title = wiki_safe_text(record["title"]).replace("{", "&#123;").replace("}", "&#125;")
+    user = wiki_safe_text(record["user"]).replace("{", "&#123;").replace("}", "&#125;")
+    source = record["source"].replace("&", "&amp;").replace("'", "&#39;")
+    when = datetime.fromtimestamp(record["time"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    excerpt = " … ".join(" ".join(words[:12]) for words in record["evidence"])
+    status_link = (f" · [[Especial:Diff/{record['status_revision']}|revisão em que a situação foi verificada]]"
+                   if record["status_revision"] else "")
+    return (
+        f"<!-- copyvio:{revision} -->\n"
+        '<div class="plainlinks" style="border:1px solid #a2a9b1;border-left:4px solid #ac6600;'
+        'padding:0.6em 0.9em;margin:0.4em 0">\n'
+        f"'''⚠️ Suspeita de cópia''' · {title} · [[Especial:Diff/{revision}|Ver diff]]\n\n"
+        f"{user} · {when} · {record['bytes']} bytes adicionados\n\n"
+        f"'''Fonte candidata''' · [{source} Abrir fonte]\n\n"
+        f"'''Trecho coincidente''' · «{wiki_safe_text(excerpt)}»\n\n"
+        f"'''Situação do texto''' · {record['status']}{status_link}\n"
+        f"</div>\n<!-- /copyvio:{revision} -->"
+    )
+
+
+def copyvio_merge_page(current, update):
+    if not current.strip():
+        current = ("__TOC__\n"
+                   "Suspeitas de cópia detectadas em artigos. Confira o diff, a fonte, a atribuição e a licença. "
+                   "Para avaliar, edite a seção do cartão e registre o resultado, a justificativa e a assinatura.\n")
+    incoming = {match[1]: match[0] for match in COPYVIO_MARKER.finditer(update)}
+    present = set()
+
+    def replace(match):
+        present.add(match[1])
+        return incoming.get(match[1], match[0])
+
+    current = COPYVIO_MARKER.sub(replace, current)
+    new_cards = []
+    for revision, card in reversed(list(incoming.items())):
+        if revision in present:
+            continue
+        new_cards.append(f'== Revisão {revision} ==\n<span id="copia-{revision}"></span>\n{card}\n\n'
+                         "'''Avaliação editorial''' · Pendente\n")
+    return current.rstrip() + ("\n\n" + "\n".join(new_cards) if new_cards else "") + "\n"
+
+
+def copyvio_worker():
+    if not COPYVIO_BRAVE_KEY or COPYVIO_MODE not in {"shadow", "publish"}:
+        return
+    state = load_json(COPYVIO_STATE_FILE, {})
+    records = state.setdefault("records", {})
+    processed = state.setdefault("processed", {})
+    last_refresh = 0
+    offset = 0
+    next_publish = 0
+    while True:
+        try:
+            try:
+                change = COPYVIO_QUEUE.get(timeout=3)
+            except queue.Empty:
+                change = None
+            if change is not None:
+                revision = str(change["revision"]["new"])
+                if revision not in processed and revision not in records:
+                    record = copyvio_candidate(change, state)
+                    processed[revision] = int(time.time())
+                    if record:
+                        records[revision] = record
+                        print("🔎 Suspeita de cópia:", revision, "|", COPYVIO_MODE)
+                    cutoff = time.time() - 7 * 86400
+                    state["processed"] = processed = {key: ts for key, ts in processed.items() if ts >= cutoff}
+                    atomic_write_json(COPYVIO_STATE_FILE, state)
+            if records and time.monotonic() - last_refresh >= 60:
+                last_refresh = time.monotonic()
+                recent = [record for record in records.values() if time.time() - record["time"] < 30 * 86400]
+                if recent:
+                    offset %= len(recent)
+                    batch = (recent[offset:] + recent[:offset])[:8]
+                    offset += len(batch)
+                    for record in batch:
+                        if copyvio_update_status(record):
+                            atomic_write_json(COPYVIO_STATE_FILE, state)
+            if COPYVIO_MODE == "publish" and records and time.monotonic() >= next_publish:
+                next_publish = time.monotonic() + 30
+                queue_wiki_edit(COPYVIO_TITLE, "\n\n".join(map(copyvio_card, records.values())),
+                                "Atualizando cartões de suspeita de cópia")
+        except Exception as error:
+            # Avoid exposing search phrases, URLs, or credentials in error logs.
+            print("⚠️ Verificação de cópia:", type(error).__name__)
+
+
 def analysis_worker():
     print("✅ Worker de análise iniciado.")
 
@@ -15360,6 +15754,15 @@ def wikimedia_loop():
                 # fiquem marcadas mesmo se o processamento atrasar.
                 consume_abuse_filter_test_edit(change)
 
+                if (COPYVIO_BRAVE_KEY and COPYVIO_MODE in {"shadow", "publish"}
+                        and change.get("namespace") == 0
+                        and (change.get("revision") or {}).get("new")
+                        and (change.get("type") == "new" or (change.get("revision") or {}).get("old"))
+                        and ((change.get("length") or {}).get("new") or 0) > 3000):
+                    try:
+                        COPYVIO_QUEUE.put_nowait(change)
+                    except queue.Full:
+                        print("⚠️ Fila de suspeitas de cópia cheia; revisão ignorada.")
                 analysis_queue.put(change)
 
         except Exception as e:
@@ -18737,6 +19140,7 @@ def main():
         ("telegram-sender", telegram_sender),
         ("account-creation-monitor", account_creation_log_monitor),
         ("analysis-worker", analysis_worker),
+        ("copyvio-worker", copyvio_worker),
         ("block-worker", block_worker),
         ("post-block-observation", post_block_observation_scheduler),
         ("protection-worker", protection_worker),
