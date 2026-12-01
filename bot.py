@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.15"
-BOT_BUILD = "4.2.15-copyvio-release"
+BOT_VERSION = "4.2.16"
+BOT_BUILD = "4.2.16-review-panel"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -175,6 +175,8 @@ WIKI_STATISTICS_TITLE = "Usuário:TelesGramBot/Estatísticas"
 WIKI_PATTERN_TITLE = "Usuário:TelesGramBot/Padrões de edições"
 WIKI_ADJUSTMENTS_TITLE = "Usuário:TelesGramBot/Ajustes"
 WIKI_HIGH_RISK_TITLE = "Usuário:TelesGramBot/Edições de alto risco"
+WIKI_HIGH_RISK_HELP_TITLE = WIKI_HIGH_RISK_TITLE + "/Ajuda"
+WIKI_HIGH_RISK_PANEL_STATUS_TITLE = WIKI_HIGH_RISK_TITLE + "/Estado da lista"
 WIKI_HIGH_RISK_SUMMARY_TITLE = "Usuário:TelesGramBot/Resumo_edicoes_de_alto_risco"
 WIKI_HIGH_RISK_ARCHIVE_PREFIX = WIKI_HIGH_RISK_TITLE + "/"
 WIKI_HIGH_RISK_ARCHIVE_INDEX_TITLE = WIKI_HIGH_RISK_ARCHIVE_PREFIX + "Arquivo"
@@ -1766,7 +1768,7 @@ def wiki_page_exists(title):
 def wiki_creation_allowed(title):
     return WIKI_CREATE_ENABLED and (
         title in (WIKI_STATUS_TITLE, WIKI_STATISTICS_TITLE, WIKI_ADJUSTMENTS_TITLE, WIKI_PATTERN_TITLE)
-        or title == COPYVIO_TITLE
+        or title in {COPYVIO_TITLE, WIKI_HIGH_RISK_HELP_TITLE, WIKI_HIGH_RISK_PANEL_STATUS_TITLE}
         or wiki_report_creation_allowed(title)
         or wiki_high_risk_title_is_allowed(title)
     )
@@ -2167,6 +2169,7 @@ def process_wiki_write_queue_once():
 def wiki_write_queue_worker():
     last_adjustments_attempt = 0
     adjustments_ready = False
+    review_status_slot = None
     mark_wiki_page_pending(WIKI_STATUS_TITLE)
     mark_wiki_page_pending(WIKI_STATISTICS_TITLE)
     mark_wiki_page_pending("Usuário:TelesGramBot/Sobre")  # Inventário apenas; sem criação/publicação automática.
@@ -2179,6 +2182,9 @@ def wiki_write_queue_worker():
                 try:
                     wiki_record_release()
                     queue_current_adjustments_log()
+                    if high_risk_publish_enabled() and not wiki_page_exists(WIKI_HIGH_RISK_HELP_TITLE):
+                        queue_wiki_edit(WIKI_HIGH_RISK_HELP_TITLE, build_high_risk_help_wikitext(),
+                                        "Criando ajuda para revisão de edições de alto risco")
                     adjustments_ready = True
                 except Exception as exc:
                     print("⚠️ Falha ao preparar /Ajustes:", safe_exception(exc))
@@ -2189,6 +2195,12 @@ def wiki_write_queue_worker():
                     state = load_json(WIKI_WRITE_QUEUE_FILE, {"pending": [], "last_attempt": 0})
                     state["pending"] = [item for item in state.get("pending", []) if item.get("title") != legacy_title]
                     atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
+            slot = int(time.time()) // 900
+            if (high_risk_publish_enabled() and WIKI_WRITE_ENABLED and not wiki_writing_paused()
+                    and slot != review_status_slot):
+                queue_wiki_edit(WIKI_HIGH_RISK_PANEL_STATUS_TITLE, build_review_panel_status(),
+                                "Atualizando estado da lista de alto risco")
+                review_status_slot = slot
             last_status = float(state.get("last_status_enqueued") or 0)
             if WIKI_WRITE_ENABLED and not wiki_writing_paused() and time.time() - last_status >= WIKI_STATUS_INTERVAL_SECONDS:
                 queue_wiki_edit(
@@ -2762,6 +2774,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.16": "Adiciona o painel de revisão, a página de ajuda e um atalho para Suspeitas de cópia.",
     "4.2.15": (
         "Integra a busca da Brave para detectar suspeitas de cópia em artigos e publica "
         "os casos com evidência em uma página própria na Wikipédia. "
@@ -2887,6 +2900,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.16": ("WIKI-UI",),
     "4.2.15": ("WIKI-UI", "TG", "FIX"),
     "4.2.14": ("WIKI-UI",),
     "4.2.13": ("WIKI-UI",),
@@ -3329,8 +3343,7 @@ def wiki_extended_statistics_wikitext():
     return "\n".join(lines)
 
 
-def build_wiki_status_wikitext():
-    now = time.time()
+def wiki_health_snapshot(now):
     cutoff = now - STATUS_WINDOW_SECONDS
     with stream_lock:
         last_event = last_stream_event_at
@@ -3339,15 +3352,23 @@ def build_wiki_status_wikitext():
     telemetry = load_json(STATUS_OPERATIONS_FILE, {})
     pending = [item for item in state.get("pending", []) if item.get("title") != WIKI_STATUS_TITLE]
     editing = WIKI_WRITE_ENABLED and not wiki_writing_paused()
-    posted, resolved = wiki_status_card_counts(cutoff, now)
-    edits = sum(cutoff <= stamp <= now for stamp in state.get("status_wiki_edits", {}).values())
     last_success = state.get("last_success_at") or 0
     last_write_failed = any(event["kind"] in {"wiki_error", "wiki_blocked"}
                             and event["at"] > max(cutoff, last_success)
                             for event in telemetry.get("events", []))
     oldest = min((item["queued_at"] for item in pending if item.get("queued_at")), default=None)
     stalled_queue = oldest is not None and now - oldest >= WIKI_STATUS_INTERVAL_SECONDS
-    health = "🟢 Ativo" if connected and editing and not last_write_failed and not stalled_queue else "🟡 Com problemas"
+    healthy = connected and editing and not last_write_failed and not stalled_queue
+    return healthy, connected, editing, last_event, state, telemetry, pending, oldest
+
+
+def build_wiki_status_wikitext():
+    now = time.time()
+    cutoff = now - STATUS_WINDOW_SECONDS
+    healthy, connected, editing, last_event, state, telemetry, pending, oldest = wiki_health_snapshot(now)
+    posted, resolved = wiki_status_card_counts(cutoff, now)
+    edits = sum(cutoff <= stamp <= now for stamp in state.get("status_wiki_edits", {}).values())
+    health = "🟢 Ativo" if healthy else "🟡 Com problemas"
     next_update = (state.get("last_status_enqueued") or now) + WIKI_STATUS_INTERVAL_SECONDS
     edit_since = state.get("status_edits_since")
     lines = [
@@ -16561,7 +16582,7 @@ def high_risk_header_transclusion():
 
 def build_high_risk_entry_template_wikitext():
     return (
-        '<div class="telesgram-high-risk-entry" '
+        '<div class="telesgram-high-risk-entry" id="revisao-{{{revid|}}}" '
         'data-telesgram-revid="{{{revid|}}}" '
         'data-telesgram-status="{{{status|pending}}}" '
         'data-telesgram-reviewer="{{{reviewer|}}}" '
@@ -16628,7 +16649,7 @@ def build_high_risk_entry_template_wikitext():
         'Gerenciada automaticamente pelo TelesGramBot.</noinclude>'
     )
 
-def build_high_risk_page(records, heading, introduction, include_dynamic_learning=True):
+def build_high_risk_page(records, heading, introduction, include_dynamic_learning=True, *, review_panel=False):
     eligible = select_high_risk_records(records)
     pattern_model = cached_high_risk_pattern_model() if include_dynamic_learning else {}
     pattern_counts = pattern_model.get("counts", {})
@@ -16636,12 +16657,23 @@ def build_high_risk_page(records, heading, introduction, include_dynamic_learnin
         "__NOINDEX__",
         high_risk_header_transclusion(),
         f"= {heading} =",
-        introduction,
-        "",
-        "Amarelo: pendente (acima de 80% até 95%); vermelho: pendente (acima de 95%); "
-        "azul: edição revista.",
     ]
-    if include_dynamic_learning:
+    if review_panel:
+        lines.extend([
+            build_high_risk_review_panel(eligible),
+            introduction,
+            "",
+            "Amarelo e vermelho: pendente · Azul: revisada.",
+            '<div style="clear:both"></div>',
+            "",
+        ])
+    else:
+        lines.extend([
+            introduction,
+            "",
+            "Amarelo: pendente (acima de 80% até 95%); vermelho: pendente (acima de 95%); azul: edição revista.",
+        ])
+    if include_dynamic_learning and not review_panel:
         lines.extend([
             "Treino experimental por contexto: reversão/eliminação e confirmação de edição indevida são exemplos de edições indevidas; patrulhamento, falso positivo e confirmação de edição legítima são exemplos de edições legítimas. "
             "Autorrevertidas e outros estados ficam fora do treino.",
@@ -17533,6 +17565,71 @@ def current_high_risk_main_page_records(now=None):
     ]
 
 
+def build_review_panel_status():
+    now = time.time()
+    healthy, _, editing, _, state, _, _, _ = wiki_health_snapshot(now)
+    if not editing or high_risk_writing_paused():
+        label = "🟡 Publicação pausada"
+    else:
+        label = "🟢 Ativa" if healthy else "🔴 Instabilidade"
+    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%d/%m %H:%M UTC")
+    expires = int(now) + 35 * 60
+    notice = state.get("status_notice") or {}
+    return (
+        "{{#ifexpr:{{#time:U}} > " + str(expires) + " | ⚪ Status desatualizado | " + label + "}}"
+        + f"<br /><small>Verificado em {stamp}</small>"
+        + (f"<br />[[{WIKI_STATUS_TITLE}#Comunicado operacional|Comunicado ativo]]" if notice.get("text") else "")
+    ) + "\n"
+
+
+def build_high_risk_review_panel(records):
+    pending = [record for record in records if high_risk_action(record)[0] is None]
+    red = sum(high_risk_background(record) == "#f8d7da" for record in pending)
+    status = "{{" + WIKI_HIGH_RISK_PANEL_STATUS_TITLE + "}}"
+    purge = "[{{fullurl:" + WIKI_HIGH_RISK_TITLE + "|action=purge}} Atualizar página]"
+    lines = [
+        '{| class="infobox plainlinks" style="width:18em;max-width:100%;float:right;margin:0 0 .7em 1em;"',
+        '! style="text-align:center;" | Painel de revisão',
+        "|-", f"| {status}<br />[[{WIKI_STATUS_TITLE}|Ver status completo]]",
+        "|-", f"| '''{len(pending)} pendentes''' · 🟡 {len(pending) - red} · 🔴 {red}",
+    ]
+    if pending:
+        lines.extend(["|-", f"| [[#revisao-{pending[0]['revision_id']}|Ir ao primeiro pendente]]"])
+    lines.extend([
+        "|-", f"| {purge} · [[{WIKI_HIGH_RISK_HELP_TITLE}|Ajuda para revisar]]",
+        "|-", f"| [[{COPYVIO_TITLE}|Suspeitas de cópia]]",
+        "|-", "| <small>Envie as avaliações selecionadas antes de atualizar.</small>", "|}",
+    ])
+    return "\n".join(lines)
+
+
+def build_high_risk_help_wikitext():
+    return f'''__NOINDEX__
+Voltar para [[{WIKI_HIGH_RISK_TITLE}|Edições de alto risco]].
+
+== Por que uma edição aparece ==
+A lista reúne edições com Revert Risk acima de {WIKI_HIGH_RISK_THRESHOLD:.0%} ou classificadas como positivas pelo CoPE-B após a triagem. As candidatas aguardam pelo menos duas horas e são reavaliadas antes da publicação. A semelhança com padrões aprendidos é informativa e não altera o risco.
+
+== Como revisar ==
+# Abra o Diff e confira as mudanças no contexto do artigo.
+# Consulte o Histórico e as Contribuições da conta se precisar esclarecer o contexto.
+# Use Ações do Selet para abrir as ações disponíveis quando o script estiver instalado.
+
+== Qual avaliação usar ==
+* Edição legítima registra que a alteração era adequada ao contexto.
+* Edição indevida registra que a alteração era inadequada. A avaliação do card é independente da reversão no artigo.
+* Reportar falso positivo indica que o alerta do detector foi inadequado. Use a opção enquanto estiver disponível no card.
+
+== Avaliação em lote e cores ==
+Selecione as avaliações nos cards e clique em Enviar avaliações na barra acima da lista. Confira o resultado antes de atualizar a página. Use Limpar seleção para descartar escolhas ainda não enviadas.
+Os cards amarelos estão pendentes. Os vermelhos também estão pendentes e têm Revert Risk acima de 95%. Os azuis já foram revistos ou resolvidos. A lixeira exclui o card e também o remove do arquivo diário quando já estiver arquivado.
+
+== Atalhos e arquivo ==
+O painel mostra o estado da lista, a última verificação e as pendências visíveis. Ir ao primeiro pendente abre o primeiro card em aberto. Atualizar página solicita a limpeza do cache da wiki. Envie as avaliações antes de atualizar.
+Use Arquivo por data para rever dias anteriores, [[{WIKI_STATUS_TITLE}|Status]] para verificar comunicados e [[{COPYVIO_TITLE}|Suspeitas de cópia]] para revisar correspondências com fontes externas.
+'''
+
+
 def build_high_risk_wikitext(now=None, records=None):
     visible = records if records is not None else current_high_risk_main_page_records(now=now)
     return build_high_risk_page(
@@ -17540,6 +17637,7 @@ def build_high_risk_wikitext(now=None, records=None):
         "Edições com alto risco de erro",
         "Esta lista inclui edições da Wikipédia em português com Revert Risk "
         f"superior a {WIKI_HIGH_RISK_THRESHOLD:.0%} ou classificadas como positivas pelo CoPE-B, após a triagem de alterações rotineiras.",
+        review_panel=True,
     )
 
 
