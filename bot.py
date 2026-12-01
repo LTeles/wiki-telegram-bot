@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.14"
-BOT_BUILD = "4.2.14-adjustment-categories"
+BOT_VERSION = "4.2.15"
+BOT_BUILD = "4.2.15-copyvio-release"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2762,6 +2762,13 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.15": (
+        "Integra a busca da Brave para detectar suspeitas de cópia em artigos e publica "
+        "os casos com evidência em uma página própria na Wikipédia. "
+        "A página recebe uma edição inicial e o log registra a atividade da busca. "
+        "Remove o monitor de criação de contas, seus avisos e comandos no Telegram. "
+        "Reúne essas mudanças em um novo anúncio de versão."
+    ),
     "4.2.14": "Reclassifica registros recentes e permite indicar as categorias das próximas versões.",
     "4.2.13": "Exibe em UTC todos os horários da página Status.",
     "4.2.12": "Permite retirar cards com conteúdo inadequado da lista e dos arquivos de alto risco.",
@@ -2880,6 +2887,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.15": ("WIKI-UI", "TG", "FIX"),
     "4.2.14": ("WIKI-UI",),
     "4.2.13": ("WIKI-UI",),
     "4.2.12": ("WIKI-UI",),
