@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.16"
-BOT_BUILD = "4.2.16-review-panel"
+BOT_VERSION = "4.2.17"
+BOT_BUILD = "4.2.17-eventstreams-resume"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -218,6 +218,7 @@ MAX_USER_EDITS = 50
 USER_CACHE_SECONDS = 3600
 
 STREAM_STALL_SECONDS = 120
+STREAM_DEDUP_LIMIT = 16384
 
 OBSERVATION_DURATION_SECONDS = 6 * 60 * 60
 TEMP_WATCH_DURATION_SECONDS = 6 * 60 * 60
@@ -2774,6 +2775,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.17": "Retoma o EventStreams após desconexões, evita processar eventos repetidos e distingue as causas no Status.",
     "4.2.16": "Adiciona o painel de revisão, a página de ajuda e um atalho para Suspeitas de cópia.",
     "4.2.15": (
         "Integra a busca da Brave para detectar suspeitas de cópia em artigos e publica "
@@ -2900,6 +2902,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.17": ("FIX", "CORE"),
     "4.2.16": ("WIKI-UI",),
     "4.2.15": ("WIKI-UI", "TG", "FIX"),
     "4.2.14": ("WIKI-UI",),
@@ -15481,27 +15484,116 @@ def is_user_tests_page(title):
     ) is not None
 
 
+def handle_ptwiki_stream_change(change):
+    global last_ptwiki_edit_at
+
+    # Logs: bloqueios e eliminações de páginas.
+    if change.get("type") == "log":
+        log_type = change.get("log_type")
+        action = change.get("log_action")
+
+        if log_type == "block":
+            if action in (
+                "block",
+                "reblock"
+            ):
+                handle_block_event(change)
+            elif action == "unblock":
+                handle_unblock_for_observation(change)
+
+        elif log_type == "protect":
+            # Registra somente proteção e alteração de uma
+            # proteção existente. Desproteções são ignoradas.
+            if action in ("protect", "modify"):
+                handle_protection_event(change)
+
+        elif (
+            log_type == "delete"
+            and action == "delete"
+        ):
+            page_deletion_queue.put(change)
+            print(
+                "🗑️ Evento de eliminação de página:",
+                change.get("title"),
+                "| por:",
+                change.get("user")
+            )
+
+        return
+
+    # Edições e criação de páginas
+    if change.get("type") not in ("edit", "new"):
+        return
+
+    if change.get("bot", False):
+        return
+
+    # Páginas pessoais de testes não entram no pipeline de
+    # análise/alertas. Aceita as formas localizadas do
+    # namespace de usuário e qualquer subpágina de /Testes.
+    if is_help_tests_page(change.get("title", "")):
+        print("🧪 Página de testes de ajuda ignorada:", change.get("title"))
+        return
+
+    if is_user_tests_page(change.get("title", "")):
+        print(
+            "🧪 Página de testes de usuário ignorada:",
+            change.get("title"),
+        )
+        return
+
+    with stream_lock:
+        last_ptwiki_edit_at = (
+            time.time()
+        )
+
+    # Captura a janela na entrada do EventStream, antes da fila
+    # de análise, para que exatamente as próximas cinco revisões
+    # fiquem marcadas mesmo se o processamento atrasar.
+    consume_abuse_filter_test_edit(change)
+
+    if (COPYVIO_BRAVE_KEY and COPYVIO_MODE in {"shadow", "publish"}
+            and change.get("namespace") == 0
+            and (change.get("revision") or {}).get("new")
+            and (change.get("type") == "new" or (change.get("revision") or {}).get("old"))
+            and ((change.get("length") or {}).get("new") or 0) > 3000):
+        try:
+            COPYVIO_QUEUE.put_nowait(change)
+        except queue.Full:
+            print("⚠️ Fila de suspeitas de cópia cheia; revisão ignorada.")
+    analysis_queue.put(change)
+
+
 def wikimedia_loop():
     global stream_connected
     global last_stream_event_at
-    global last_ptwiki_edit_at
     global current_stream_response
+
+    last_event_id = None
+    # Os cursores por timestamp podem repetir eventos na fronteira da retomada.
+    # Guardamos apenas identificadores da ptwiki e descartamos os mais antigos.
+    seen_changes = {}
+    failed_change = None
+    failed_attempts = 0
 
     while True:
         response = None
+        received_event = False
+        disconnect_reason = "Fluxo encerrado pelo servidor"
 
         try:
-            print(
-                "📡 Conectando ao Wikimedia EventStreams..."
-            )
+            headers = HEADERS.copy()
+            if last_event_id:
+                headers["Last-Event-ID"] = last_event_id
+            print("📡 Conectando ao Wikimedia EventStreams...",
+                  "(retomando do último evento)" if last_event_id else "")
 
             response = requests.get(
                 WIKIMEDIA_STREAM,
-                headers=HEADERS,
+                headers=headers,
                 stream=True,
-                timeout=(15, 90)
+                timeout=(15, 90),
             )
-
             response.raise_for_status()
 
             with stream_lock:
@@ -15509,120 +15601,75 @@ def wikimedia_loop():
                 stream_connected = True
                 last_stream_event_at = time.time()
 
-            record_status_operation("stream_up")
-            client = SSEClient(response)
-
-            print("✅ EventStreams conectado.")
-
-            for event in client.events():
-                with stream_lock:
-                    last_stream_event_at = (
-                        time.time()
-                    )
-
+            for event in SSEClient(response).events():
+                if event.event == "error":
+                    disconnect_reason = "EventStreams retornou um evento de erro"
+                    break
                 if not event.data:
                     continue
 
                 try:
-                    change = json.loads(
-                        event.data
-                    )
+                    change = json.loads(event.data)
                 except json.JSONDecodeError:
                     continue
-
-                if change.get("wiki") != "ptwiki":
-                    continue
-
-                # Logs: bloqueios e eliminações de páginas.
-                if change.get("type") == "log":
-                    log_type = change.get("log_type")
-                    action = change.get("log_action")
-
-                    if log_type == "block":
-                        if action in (
-                            "block",
-                            "reblock"
-                        ):
-                            handle_block_event(change)
-                        elif action == "unblock":
-                            handle_unblock_for_observation(change)
-
-                    elif log_type == "protect":
-                        # Registra somente proteção e alteração de uma
-                        # proteção existente. Desproteções são ignoradas.
-                        if action in ("protect", "modify"):
-                            handle_protection_event(change)
-
-                    elif (
-                        log_type == "delete"
-                        and action == "delete"
-                    ):
-                        page_deletion_queue.put(change)
-                        print(
-                            "🗑️ Evento de eliminação de página:",
-                            change.get("title"),
-                            "| por:",
-                            change.get("user")
-                        )
-
-                    continue
-
-                # Edições e criação de páginas
-                if change.get("type") not in ("edit", "new"):
-                    continue
-
-                if change.get("bot", False):
-                    continue
-
-                # Páginas pessoais de testes não entram no pipeline de
-                # análise/alertas. Aceita as formas localizadas do
-                # namespace de usuário e qualquer subpágina de /Testes.
-                if is_help_tests_page(change.get("title", "")):
-                    print("🧪 Página de testes de ajuda ignorada:", change.get("title"))
-                    continue
-
-                if is_user_tests_page(change.get("title", "")):
-                    print(
-                        "🧪 Página de testes de usuário ignorada:",
-                        change.get("title"),
-                    )
+                if not isinstance(change, dict):
                     continue
 
                 with stream_lock:
-                    last_ptwiki_edit_at = (
-                        time.time()
-                    )
+                    last_stream_event_at = time.time()
 
-                # Captura a janela na entrada do EventStream, antes da fila
-                # de análise, para que exatamente as próximas cinco revisões
-                # fiquem marcadas mesmo se o processamento atrasar.
-                consume_abuse_filter_test_edit(change)
+                if not received_event:
+                    record_status_operation("stream_up")
+                    received_event = True
+                    print("✅ EventStreams recebendo eventos.")
 
-                if (COPYVIO_BRAVE_KEY and COPYVIO_MODE in {"shadow", "publish"}
-                        and change.get("namespace") == 0
-                        and (change.get("revision") or {}).get("new")
-                        and (change.get("type") == "new" or (change.get("revision") or {}).get("old"))
-                        and ((change.get("length") or {}).get("new") or 0) > 3000):
-                    try:
-                        COPYVIO_QUEUE.put_nowait(change)
-                    except queue.Full:
-                        print("⚠️ Fila de suspeitas de cópia cheia; revisão ignorada.")
-                analysis_queue.put(change)
+                if change.get("wiki") == "ptwiki":
+                    revision = (change.get("revision") or {}).get("new")
+                    key = ("revision", revision) if revision else ("rcid", change.get("id"))
+                    if key[1] is None or key not in seen_changes:
+                        try:
+                            handle_ptwiki_stream_change(change)
+                        except Exception as exc:
+                            record_status_operation("analysis_error", "Falha ao encaminhar evento da ptwiki")
+                            print("❌ Erro ao encaminhar evento da ptwiki:", key, safe_exception(exc))
+                            failed_key = key if key[1] is not None else event.id
+                            failed_attempts = failed_attempts + 1 if failed_key == failed_change else 1
+                            failed_change = failed_key
+                            if last_event_id and failed_attempts < 3:
+                                disconnect_reason = "Retomada após falha no encaminhamento de evento"
+                                break
+                            print("⚠️ Evento da ptwiki descartado após falha de encaminhamento:", key)
+                        else:
+                            if key == failed_change or event.id == failed_change:
+                                failed_change = None
+                                failed_attempts = 0
+                            if key[1] is not None:
+                                seen_changes[key] = None
+                                if len(seen_changes) > STREAM_DEDUP_LIMIT:
+                                    del seen_changes[next(iter(seen_changes))]
 
-        except Exception as e:
-            print(
-                "⚠️ EventStreams desconectado:",
-                safe_exception(e)
-            )
+                # Confirma o cursor depois do encaminhamento ou descarte do evento.
+                if event.id:
+                    last_event_id = event.id
 
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else "desconhecido"
+            disconnect_reason = f"EventStreams retornou HTTP {code}"
+            print("⚠️ EventStreams:", safe_exception(exc))
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            read_timeout = any(isinstance(arg, urllib3.exceptions.ReadTimeoutError) for arg in exc.args)
+            if isinstance(exc, requests.Timeout) or read_timeout:
+                disconnect_reason = "Tempo limite da conexão ou leitura do EventStreams"
+            else:
+                disconnect_reason = "Falha de conexão com EventStreams"
+            print("⚠️ EventStreams:", safe_exception(exc))
+        except Exception as exc:
+            disconnect_reason = "Erro durante a leitura do EventStreams"
+            print("⚠️ EventStreams:", safe_exception(exc))
         finally:
             with stream_lock:
-                if (
-                    current_stream_response
-                    is response
-                ):
+                if current_stream_response is response:
                     current_stream_response = None
-
                 stream_connected = False
 
             if response is not None:
@@ -15631,8 +15678,8 @@ def wikimedia_loop():
                 except Exception:
                     pass
 
-        record_status_operation("stream_down", "Conexão interrompida ou indisponível")
-        print("🔄 Reconectando em 5 segundos...")
+        record_status_operation("stream_down", disconnect_reason)
+        print(f"🔄 {disconnect_reason}. Reconectando em 5 segundos...")
         time.sleep(5)
 
 
