@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.18"
-BOT_BUILD = "4.2.18-review-help"
+BOT_VERSION = "4.2.21"
+BOT_BUILD = "4.2.21-review-status-interval"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -177,6 +177,7 @@ WIKI_ADJUSTMENTS_TITLE = "Usuário:TelesGramBot/Ajustes"
 WIKI_HIGH_RISK_TITLE = "Usuário:TelesGramBot/Edições de alto risco"
 WIKI_HIGH_RISK_HELP_TITLE = WIKI_HIGH_RISK_TITLE + "/Ajuda"
 WIKI_HIGH_RISK_PANEL_STATUS_TITLE = WIKI_HIGH_RISK_TITLE + "/Estado da lista"
+WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL = 20 * 60
 WIKI_HIGH_RISK_SUMMARY_TITLE = "Usuário:TelesGramBot/Resumo_edicoes_de_alto_risco"
 WIKI_HIGH_RISK_ARCHIVE_PREFIX = WIKI_HIGH_RISK_TITLE + "/"
 WIKI_HIGH_RISK_ARCHIVE_INDEX_TITLE = WIKI_HIGH_RISK_ARCHIVE_PREFIX + "Arquivo"
@@ -1895,6 +1896,9 @@ def queue_wiki_edit(
         ):
             return False
         if (state.get("published_hashes") or {}).get(title) == digest:
+            if title in {WIKI_HIGH_RISK_SUMMARY_TITLE, WIKI_HIGH_RISK_PANEL_STATUS_TITLE} and current:
+                state["pending"].remove(current)
+                atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             return False
         mark_wiki_page_pending(title)
         pending = [item for item in state.get("pending", []) if item.get("title") != title]
@@ -1986,6 +1990,12 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
             state["last_attempt"] = reserved_at
         atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
         context = wiki_page_write_context(title)
+        if title == WIKI_HIGH_RISK_PANEL_STATUS_TITLE and context.get("timestamp"):
+            last_revision = datetime.fromisoformat(context["timestamp"].replace("Z", "+00:00")).timestamp()
+            if now - last_revision < WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL:
+                state["review_status_last_edit_at"] = last_revision
+                atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
+                return False
         if title == COPYVIO_TITLE:
             current = _revision_content_for_diff(context["revid"], missing=None) if context["exists"] else ""
             if context["exists"] and current is None:
@@ -2080,12 +2090,15 @@ def process_wiki_write_queue_once():
             now - last_any_attempt >= WIKI_GLOBAL_WRITE_INTERVAL_SECONDS
         )
         due = [
-            (0 if item.get("write_class") == "high_risk" else 1, index, item)
+            (-1 if item.get("title") == WIKI_HIGH_RISK_SUMMARY_TITLE
+             else 0 if item.get("write_class") == "high_risk" else 1, index, item)
             for index, item in enumerate(pending)
             if now - wiki_last_attempt(
                 state, item.get("write_class", "general")
             ) >= wiki_write_interval_seconds(item.get("write_class", "general"))
             and global_interval_elapsed
+            and (item.get("title") != WIKI_HIGH_RISK_PANEL_STATUS_TITLE
+                 or now - state.get("review_status_last_edit_at", 0) >= WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL)
             and (
                 item.get("write_class") != "high_risk"
                 or not high_risk_writing_paused()
@@ -2142,6 +2155,8 @@ def process_wiki_write_queue_once():
             state["last_success_at"] = time.time()
             if item["title"] == WIKI_STATUS_TITLE:
                 state["status_notice_pending"] = False
+            if not nochange and item["title"] == WIKI_HIGH_RISK_PANEL_STATUS_TITLE:
+                state["review_status_last_edit_at"] = state["last_success_at"]
             if not nochange:
                 edits = state.get("status_wiki_edits", {})
                 cutoff = state["last_success_at"] - STATUS_WINDOW_SECONDS
@@ -2175,7 +2190,7 @@ def process_wiki_write_queue_once():
 def wiki_write_queue_worker():
     last_adjustments_attempt = 0
     adjustments_ready = False
-    review_status_slot = None
+    next_review_status_check = 0
     mark_wiki_page_pending(WIKI_STATUS_TITLE)
     mark_wiki_page_pending(WIKI_STATISTICS_TITLE)
     mark_wiki_page_pending("Usuário:TelesGramBot/Sobre")  # Inventário apenas; sem criação/publicação automática.
@@ -2201,12 +2216,11 @@ def wiki_write_queue_worker():
                     state = load_json(WIKI_WRITE_QUEUE_FILE, {"pending": [], "last_attempt": 0})
                     state["pending"] = [item for item in state.get("pending", []) if item.get("title") != legacy_title]
                     atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
-            slot = int(time.time()) // 900
             if (high_risk_publish_enabled() and WIKI_WRITE_ENABLED and not wiki_writing_paused()
-                    and slot != review_status_slot):
+                    and time.monotonic() >= next_review_status_check):
                 queue_wiki_edit(WIKI_HIGH_RISK_PANEL_STATUS_TITLE, build_review_panel_status(),
                                 "Atualizando estado da lista de alto risco")
-                review_status_slot = slot
+                next_review_status_check = time.monotonic() + WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL
             last_status = float(state.get("last_status_enqueued") or 0)
             if WIKI_WRITE_ENABLED and not wiki_writing_paused() and time.time() - last_status >= WIKI_STATUS_INTERVAL_SECONDS:
                 queue_wiki_edit(
@@ -2780,6 +2794,8 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.21": "Verifica o Estado da lista a cada 20 minutos e só publica mudanças visíveis.",
+    "4.2.20": "Prioriza a atualização do resumo de pendências do Selet e o atualiza após avaliações manuais.",
     "4.2.18": "Remove o atalho para o primeiro card pendente e amplia a ajuda da lista de alto risco.",
     "4.2.17": "Retoma o EventStreams após desconexões, evita processar eventos repetidos e distingue as causas no Status.",
     "4.2.16": "Adiciona o painel de revisão, a página de ajuda e um atalho para Suspeitas de cópia.",
@@ -2908,6 +2924,8 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.21": ("WIKI-UI",),
+    "4.2.20": ("FIX", "WIKI-UI"),
     "4.2.18": ("WIKI-UI",),
     "4.2.17": ("FIX", "CORE"),
     "4.2.16": ("WIKI-UI",),
@@ -17626,14 +17644,10 @@ def build_review_panel_status():
         label = "🟡 Publicação pausada"
     else:
         label = "🟢 Ativa" if healthy else "🔴 Instabilidade"
-    stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%d/%m %H:%M UTC")
-    expires = int(now) + 35 * 60
     notice = state.get("status_notice") or {}
-    return (
-        "{{#ifexpr:{{#time:U}} > " + str(expires) + " | ⚪ Status desatualizado | " + label + "}}"
-        + f"<br /><small>Verificado em {stamp}</small>"
-        + (f"<br />[[{WIKI_STATUS_TITLE}#Comunicado operacional|Comunicado ativo]]" if notice.get("text") else "")
-    ) + "\n"
+    if notice.get("text"):
+        label += f"<br />[[{WIKI_STATUS_TITLE}#Comunicado operacional|Comunicado ativo]]"
+    return label + "\n"
 
 
 def build_high_risk_review_panel(records):
@@ -17682,7 +17696,7 @@ A lista reúne edições com Revert Risk acima de {WIKI_HIGH_RISK_THRESHOLD:.0%}
 Selecione as avaliações nos cards, confira a seleção na barra acima da lista e clique em Enviar avaliações. Aguarde o resultado. Use Limpar seleção para descartar escolhas ainda não enviadas. Envie as avaliações antes de usar Atualizar página, que limpa o cache da Wikipédia.
 
 == Painel, arquivo e suspeitas de cópia ==
-* O painel mostra as pendências visíveis, o estado da lista e a hora da última verificação em UTC.
+* O painel mostra as pendências visíveis e o último estado publicado da lista. Para conferir a hora da última atualização do diagnóstico, abra Status.
 * Arquivo por data leva aos cards de dias anteriores.
 * [[{WIKI_STATUS_TITLE}|Status]] mostra informações sobre pausas, atrasos e comunicados.
 * [[{COPYVIO_TITLE}|Suspeitas de cópia]] lista correspondências com fontes externas. Confira o diff, a fonte e a atribuição antes de avaliar.
@@ -17756,6 +17770,8 @@ def build_high_risk_summary_wikitext(now=None):
     records = select_high_risk_records(current_high_risk_main_page_records(now=now))
     counts = {"amarelo": 0, "laranja": 0, "vermelho": 0}
     for record in records:
+        if high_risk_action(record)[0] is not None:
+            continue
         try:
             shown_percent = int(round(float(record.get("revert_risk")) * 100))
         except (TypeError, ValueError, OverflowError):
@@ -18228,6 +18244,11 @@ def queue_high_risk_manual_refreshes(revision_ids):
     if not records:
         return False
     archived = ptwiki_publishable_high_risk_records()
+    queue_high_risk_wiki_edit(
+        WIKI_HIGH_RISK_SUMMARY_TITLE,
+        build_high_risk_summary_wikitext(),
+        "Atualizando totais pendentes de alto risco",
+    )
     # A lista principal pode deixar de conter o item depois da resolução.
     queue_high_risk_wiki_edit(
         WIKI_HIGH_RISK_TITLE,
@@ -18383,8 +18404,7 @@ def queue_high_risk_wiki_pages():
         priority=True,
         publication_revision_ids=publication_ids,
     )
-    # Enqueue the machine-readable totals after the main page so it is published
-    # only when its counts actually differ from the last published data.
+    # A fila prioriza o resumo e publica apenas quando os totais mudam.
     queued_any = queue_high_risk_wiki_edit(
         WIKI_HIGH_RISK_SUMMARY_TITLE,
         build_high_risk_summary_wikitext(),
