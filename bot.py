@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.17"
-BOT_BUILD = "4.2.17-eventstreams-resume"
+BOT_VERSION = "4.2.18"
+BOT_BUILD = "4.2.18-review-help"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -1992,6 +1992,11 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
                 # Treat an unreadable base as an error rather than replacing editor content.
                 raise RuntimeError("Base da página de suspeitas de cópia indisponível")
             wikitext = copyvio_merge_page(current, wikitext)
+        if title == WIKI_HIGH_RISK_HELP_TITLE:
+            current = _revision_content_for_diff(context["revid"], missing=None) if context["exists"] else ""
+            if current is None:
+                raise RuntimeError("Não foi possível ler a versão atual da Ajuda")
+            wikitext = merge_high_risk_help_wikitext(current, wikitext)
         exists = context["exists"]
         create = not exists
         if create and not wiki_creation_allowed(title):
@@ -2183,9 +2188,9 @@ def wiki_write_queue_worker():
                 try:
                     wiki_record_release()
                     queue_current_adjustments_log()
-                    if high_risk_publish_enabled() and not wiki_page_exists(WIKI_HIGH_RISK_HELP_TITLE):
+                    if high_risk_publish_enabled():
                         queue_wiki_edit(WIKI_HIGH_RISK_HELP_TITLE, build_high_risk_help_wikitext(),
-                                        "Criando ajuda para revisão de edições de alto risco")
+                                        "Atualizando ajuda para revisão de edições de alto risco")
                     adjustments_ready = True
                 except Exception as exc:
                     print("⚠️ Falha ao preparar /Ajustes:", safe_exception(exc))
@@ -2775,6 +2780,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.18": "Remove o atalho para o primeiro card pendente e amplia a ajuda da lista de alto risco.",
     "4.2.17": "Retoma o EventStreams após desconexões, evita processar eventos repetidos e distingue as causas no Status.",
     "4.2.16": "Adiciona o painel de revisão, a página de ajuda e um atalho para Suspeitas de cópia.",
     "4.2.15": (
@@ -2902,6 +2908,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.18": ("WIKI-UI",),
     "4.2.17": ("FIX", "CORE"),
     "4.2.16": ("WIKI-UI",),
     "4.2.15": ("WIKI-UI", "TG", "FIX"),
@@ -17640,8 +17647,6 @@ def build_high_risk_review_panel(records):
         "|-", f"| {status}<br />[[{WIKI_STATUS_TITLE}|Ver status completo]]",
         "|-", f"| '''{len(pending)} pendentes''' · 🟡 {len(pending) - red} · 🔴 {red}",
     ]
-    if pending:
-        lines.extend(["|-", f"| [[#revisao-{pending[0]['revision_id']}|Ir ao primeiro pendente]]"])
     lines.extend([
         "|-", f"| {purge} · [[{WIKI_HIGH_RISK_HELP_TITLE}|Ajuda para revisar]]",
         "|-", f"| [[{COPYVIO_TITLE}|Suspeitas de cópia]]",
@@ -17651,6 +17656,50 @@ def build_high_risk_review_panel(records):
 
 
 def build_high_risk_help_wikitext():
+    return f'''<!-- telesgrambot:guia-inicio -->
+__NOINDEX__
+[[{WIKI_HIGH_RISK_TITLE}|Voltar à lista de edições de alto risco]]
+
+== Como revisar um card ==
+# Abra o Diff para conferir o que foi acrescentado, retirado ou substituído. Use a prévia do card para localizar a mudança.
+# Consulte o Histórico da página se houver edições posteriores. Abra Contribuições para entender a sequência de alterações da conta.
+# Se for necessário agir na Wikipédia, use a ação apropriada. Ações do Selet abre as opções do script para quem o tem instalado. Registre a avaliação do card depois de conferir a edição.
+
+== Por que a edição aparece ==
+A lista reúne edições com Revert Risk acima de {WIKI_HIGH_RISK_THRESHOLD:.0%} ou classificadas como positivas pelo CoPE-B após a triagem. As candidatas aguardam pelo menos duas horas e são reavaliadas antes da publicação.
+* Revert Risk estima a chance de reversão.
+* CoPE-B aplica os critérios do detector à edição.
+* Padrão IA indica semelhança com exemplos anteriores, sem alterar o risco calculado.
+* Amarelo e vermelho indicam pendência. O vermelho corresponde a Revert Risk acima de 95%. Azul indica que o caso foi revisto ou resolvido, por exemplo por patrulhamento, reversão ou avaliação manual.
+
+== Qual avaliação usar ==
+* Edição legítima registra que a mudança era adequada, como uma atualização correta apoiada por fonte.
+* Edição indevida registra que a alteração era inadequada, como uma remoção injustificada de conteúdo. Se precisar reverter, faça essa ação no artigo separadamente.
+* Reportar falso positivo avalia o alerta do detector, por exemplo quando uma correção rotineira foi sinalizada como suspeita. Use enquanto o botão estiver disponível.
+* A lixeira exclui o card também do arquivo diário, se já estiver arquivado. Confira a confirmação antes de prosseguir.
+
+== Avaliação em lote ==
+Selecione as avaliações nos cards, confira a seleção na barra acima da lista e clique em Enviar avaliações. Aguarde o resultado. Use Limpar seleção para descartar escolhas ainda não enviadas. Envie as avaliações antes de usar Atualizar página, que limpa o cache da Wikipédia.
+
+== Painel, arquivo e suspeitas de cópia ==
+* O painel mostra as pendências visíveis, o estado da lista e a hora da última verificação em UTC.
+* Arquivo por data leva aos cards de dias anteriores.
+* [[{WIKI_STATUS_TITLE}|Status]] mostra informações sobre pausas, atrasos e comunicados.
+* [[{COPYVIO_TITLE}|Suspeitas de cópia]] lista correspondências com fontes externas. Confira o diff, a fonte e a atribuição antes de avaliar.
+<!-- telesgrambot:guia-fim -->
+'''
+
+
+def merge_high_risk_help_wikitext(current, guide):
+    marker = r"<!-- telesgrambot:guia-inicio -->.*?<!-- telesgrambot:guia-fim -->"
+    if re.search(marker, current, flags=re.S):
+        return re.sub(marker, lambda _: guide.strip(), current, count=1, flags=re.S)
+    if not current.strip() or current.strip() == legacy_high_risk_help_wikitext().strip():
+        return guide
+    return current.rstrip() + "\n\n" + guide
+
+
+def legacy_high_risk_help_wikitext():
     return f'''__NOINDEX__
 Voltar para [[{WIKI_HIGH_RISK_TITLE}|Edições de alto risco]].
 
