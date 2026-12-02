@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.21"
-BOT_BUILD = "4.2.21-review-status-interval"
+BOT_VERSION = "4.2.22"
+BOT_BUILD = "4.2.22-shared-pending-counts"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2794,6 +2794,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.22": "Unifica as contagens de pendências do painel e do Selet.",
     "4.2.21": "Verifica o Estado da lista a cada 20 minutos e só publica mudanças visíveis.",
     "4.2.20": "Prioriza a atualização do resumo de pendências do Selet e o atualiza após avaliações manuais.",
     "4.2.18": "Remove o atalho para o primeiro card pendente e amplia a ajuda da lista de alto risco.",
@@ -2924,6 +2925,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.22": ("FIX", "WIKI-UI"),
     "4.2.21": ("WIKI-UI",),
     "4.2.20": ("FIX", "WIKI-UI"),
     "4.2.18": ("WIKI-UI",),
@@ -17651,15 +17653,15 @@ def build_review_panel_status():
 
 
 def build_high_risk_review_panel(records):
-    pending = [record for record in records if high_risk_action(record)[0] is None]
-    red = sum(high_risk_background(record) == "#f8d7da" for record in pending)
+    counts = count_high_risk_pending(records)
+    total = sum(counts.values())
     status = "{{" + WIKI_HIGH_RISK_PANEL_STATUS_TITLE + "}}"
     purge = "[{{fullurl:" + WIKI_HIGH_RISK_TITLE + "|action=purge}} Atualizar página]"
     lines = [
         '{| class="infobox plainlinks" style="width:18em;max-width:100%;float:right;margin:0 0 .7em 1em;"',
         '! style="text-align:center;" | Painel de revisão',
         "|-", f"| {status}<br />[[{WIKI_STATUS_TITLE}|Ver status completo]]",
-        "|-", f"| '''{len(pending)} pendentes''' · 🟡 {len(pending) - red} · 🔴 {red}",
+        "|-", f"| '''{total} pendentes''' · 🟡 {counts['amarelo']} · 🟠 {counts['laranja']} · 🔴 {counts['vermelho']}",
     ]
     lines.extend([
         "|-", f"| {purge} · [[{WIKI_HIGH_RISK_HELP_TITLE}|Ajuda para revisar]]",
@@ -17696,7 +17698,7 @@ A lista reúne edições com Revert Risk acima de {WIKI_HIGH_RISK_THRESHOLD:.0%}
 Selecione as avaliações nos cards, confira a seleção na barra acima da lista e clique em Enviar avaliações. Aguarde o resultado. Use Limpar seleção para descartar escolhas ainda não enviadas. Envie as avaliações antes de usar Atualizar página, que limpa o cache da Wikipédia.
 
 == Painel, arquivo e suspeitas de cópia ==
-* O painel mostra as pendências visíveis e o último estado publicado da lista. Para conferir a hora da última atualização do diagnóstico, abra Status.
+* O painel mostra as pendências visíveis e o último estado publicado da lista. Os totais usam as faixas do Selet: amarelo abaixo de 90% ou sem pontuação, laranja de 90% a 94% e vermelho a partir de 95%, pelo percentual exibido. Para conferir a hora da última atualização do diagnóstico, abra Status.
 * Arquivo por data leva aos cards de dias anteriores.
 * [[{WIKI_STATUS_TITLE}|Status]] mostra informações sobre pausas, atrasos e comunicados.
 * [[{COPYVIO_TITLE}|Suspeitas de cópia]] lista correspondências com fontes externas. Confira o diff, a fonte e a atribuição antes de avaliar.
@@ -17765,23 +17767,24 @@ def _high_risk_summary_updated_at(counts, now=None):
         return str(state["atualizado"])
 
 
-def build_high_risk_summary_wikitext(now=None):
-    """Raw JSON consumed by Selet; counts match the visible pending main-page cards."""
-    records = select_high_risk_records(current_high_risk_main_page_records(now=now))
+def count_high_risk_pending(records):
+    """Conta todos os cards elegíveis ainda pendentes nas faixas do Selet."""
     counts = {"amarelo": 0, "laranja": 0, "vermelho": 0}
     for record in records:
         if high_risk_action(record)[0] is not None:
             continue
-        try:
-            shown_percent = int(round(float(record.get("revert_risk")) * 100))
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if 81 <= shown_percent <= 89:
-            counts["amarelo"] += 1
-        elif 90 <= shown_percent <= 94:
-            counts["laranja"] += 1
-        elif shown_percent >= 95:
-            counts["vermelho"] += 1
+        risk = record.get("revert_risk")
+        shown_percent = round((risk or 0) * 100)
+        # O CoPE-B pode qualificar um card com risco baixo ou sem pontuação.
+        bucket = "vermelho" if shown_percent >= 95 else "laranja" if shown_percent >= 90 else "amarelo"
+        counts[bucket] += 1
+    return counts
+
+
+def build_high_risk_summary_wikitext(now=None):
+    """JSON consumido pelo Selet com as mesmas faixas do painel."""
+    records = select_high_risk_records(current_high_risk_main_page_records(now=now))
+    counts = count_high_risk_pending(records)
     payload = {**counts, "atualizado": _high_risk_summary_updated_at(counts, now=now)}
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
 
