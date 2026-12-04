@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.23"
-BOT_BUILD = "4.2.23-shared-pending-summary"
+BOT_VERSION = "4.2.24"
+BOT_BUILD = "4.2.24-published-card-summary"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2097,6 +2097,7 @@ def process_wiki_write_queue_once():
                 state, item.get("write_class", "general")
             ) >= wiki_write_interval_seconds(item.get("write_class", "general"))
             and global_interval_elapsed
+            and (item.get("title") != WIKI_HIGH_RISK_SUMMARY_TITLE or "published_main_counts" in state)
             and (item.get("title") != WIKI_HIGH_RISK_PANEL_STATUS_TITLE
                  or now - state.get("review_status_last_edit_at", 0) >= WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL)
             and (
@@ -2168,6 +2169,8 @@ def process_wiki_write_queue_once():
             state.setdefault("published_hashes", {})[item["title"]] = hashlib.sha256(
                 item["text"].encode("utf-8")
             ).hexdigest()
+            if item["title"] == WIKI_HIGH_RISK_TITLE:
+                state["published_main_counts"] = item["main_counts"]
             remember_high_risk_archive_existence(state, item["title"], exists=True)
             atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             # Never remove a newer, coalesced update of the same page.
@@ -2177,6 +2180,8 @@ def process_wiki_write_queue_once():
                 mark_wiki_page_published(item["title"])
             # A coalesced replacement may already be queued, but the edit just
             # confirmed by the API still published these exact candidates.
+            if item["title"] == WIKI_HIGH_RISK_TITLE:
+                queue_published_high_risk_summary()
             if item.get("publication_revision_ids"):
                 mark_high_risk_candidates_published(
                     item["publication_revision_ids"],
@@ -2796,6 +2801,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.24": "Sincroniza o resumo de pendências com os cards da última publicação confirmada da lista principal.",
     "4.2.23": "Faz o painel ler o resumo de pendências do Selet e renova o cache da lista após a publicação do resumo.",
     "4.2.22": "Unifica as contagens de pendências do painel e do Selet.",
     "4.2.21": "Verifica o Estado da lista a cada 20 minutos e só publica mudanças visíveis.",
@@ -2928,6 +2934,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.24": ("FIX", "WIKI-UI"),
     "4.2.23": ("FIX", "WIKI-UI"),
     "4.2.22": ("FIX", "WIKI-UI"),
     "4.2.21": ("WIKI-UI",),
@@ -17458,16 +17465,12 @@ def prepare_high_risk_write_item(item):
     title = prepared.get("title")
     if title == WIKI_HIGH_RISK_TITLE:
         main_records = current_high_risk_main_page_records()
-        prepared["text"] = build_high_risk_wikitext(records=main_records)
-        prepared["publication_revision_ids"] = [
-            int(record["revision_id"])
-            for record in select_high_risk_records(
-                [dict(record) for record in main_records]
-            )
-            if record.get("revision_id")
-        ]
+        eligible = select_high_risk_records(main_records)
+        prepared["text"] = build_high_risk_wikitext(records=eligible)
+        prepared["main_counts"] = count_high_risk_pending(eligible)
+        prepared["publication_revision_ids"] = [record["revision_id"] for record in eligible]
     elif title == WIKI_HIGH_RISK_SUMMARY_TITLE:
-        prepared["text"] = build_high_risk_summary_wikitext()
+        prepared["text"] = build_high_risk_summary_wikitext(load_json(WIKI_WRITE_QUEUE_FILE, {})["published_main_counts"])
     elif title == WIKI_HIGH_RISK_HEADER_TITLE:
         prepared["text"] = build_high_risk_header_wikitext(archived)
     elif title == WIKI_HIGH_RISK_ARCHIVE_INDEX_TITLE:
@@ -17746,7 +17749,7 @@ Use Arquivo por data para rever dias anteriores, [[{WIKI_STATUS_TITLE}|Status]] 
 
 def build_high_risk_wikitext(now=None, records=None):
     visible = records if records is not None else current_high_risk_main_page_records(now=now)
-    return build_high_risk_page(
+    return "<!-- Painel: resumo da lista publicada -->\n" + build_high_risk_page(
         visible,
         "Edições com alto risco de erro",
         "Esta lista inclui edições da Wikipédia em português com Revert Risk "
@@ -17783,12 +17786,22 @@ def count_high_risk_pending(records):
     return counts
 
 
-def build_high_risk_summary_wikitext(now=None):
-    """JSON consumido pelo Selet com as mesmas faixas do painel."""
-    records = select_high_risk_records(current_high_risk_main_page_records(now=now))
-    counts = count_high_risk_pending(records)
-    payload = {**counts, "atualizado": _high_risk_summary_updated_at(counts, now=now)}
+def build_high_risk_summary_wikitext(counts):
+    """JSON consumido pelo Selet e pelo painel."""
+    payload = {**counts, "atualizado": _high_risk_summary_updated_at(counts)}
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+
+def queue_published_high_risk_summary():
+    with WIKI_WRITE_LOCK:
+        counts = load_json(WIKI_WRITE_QUEUE_FILE, {}).get("published_main_counts")
+        if counts is None:
+            return False
+        return queue_high_risk_wiki_edit(
+            WIKI_HIGH_RISK_SUMMARY_TITLE,
+            build_high_risk_summary_wikitext(counts),
+            "Sincronizando o resumo com a lista de alto risco publicada",
+        )
 
 
 def build_high_risk_daily_wikitext(day, records):
@@ -18249,11 +18262,6 @@ def queue_high_risk_manual_refreshes(revision_ids):
     if not records:
         return False
     archived = ptwiki_publishable_high_risk_records()
-    queue_high_risk_wiki_edit(
-        WIKI_HIGH_RISK_SUMMARY_TITLE,
-        build_high_risk_summary_wikitext(),
-        "Atualizando totais pendentes de alto risco",
-    )
     # A lista principal pode deixar de conter o item depois da resolução.
     queue_high_risk_wiki_edit(
         WIKI_HIGH_RISK_TITLE,
@@ -18409,12 +18417,8 @@ def queue_high_risk_wiki_pages():
         priority=True,
         publication_revision_ids=publication_ids,
     )
-    # A fila prioriza o resumo e publica apenas quando os totais mudam.
-    queued_any = queue_high_risk_wiki_edit(
-        WIKI_HIGH_RISK_SUMMARY_TITLE,
-        build_high_risk_summary_wikitext(),
-        "Atualizando totais pendentes de alto risco",
-    ) or queued_any
+    # Recupera uma atualização do resumo que tenha ficado por enfileirar.
+    queued_any = queue_published_high_risk_summary() or queued_any
     # Priority inserts at the head. Enqueue in reverse dependency order so a
     # first deployment creates the template and header before the main page.
     queued_any = queue_high_risk_wiki_edit(
