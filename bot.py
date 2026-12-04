@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.24"
-BOT_BUILD = "4.2.24-published-card-summary"
+BOT_VERSION = "4.2.25"
+BOT_BUILD = "4.2.25-card-edit-summary"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2801,6 +2801,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.25": "Exibe o sumário original da edição em um bloco separado acima da prévia do diff nos cards de alto risco.",
     "4.2.24": "Sincroniza o resumo de pendências com os cards da última publicação confirmada da lista principal.",
     "4.2.23": "Faz o painel ler o resumo de pendências do Selet e renova o cache da lista após a publicação do resumo.",
     "4.2.22": "Unifica as contagens de pendências do painel e do Selet.",
@@ -2934,6 +2935,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.25": ("WIKI-UI",),
     "4.2.24": ("FIX", "WIKI-UI"),
     "4.2.23": ("FIX", "WIKI-UI"),
     "4.2.22": ("FIX", "WIKI-UI"),
@@ -16613,12 +16615,20 @@ def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True):
         text = text.replace("{", "&#123;").replace("}", "&#125;")
         return text
 
+    edit_summary = " ".join(str(record.get("edit_comment") or "").split())
+    if edit_summary and edit_summary != "Sem resumo":
+        # O sumário é texto do editor. Evite marcação wiki e autolinks.
+        edit_summary = wiki_preview_spam_safe_text(wiki_safe_text(edit_summary)).replace("_", "&#95;").replace("~", "&#126;")
+    else:
+        edit_summary = ""
+
     return (
         "{{" + WIKI_HIGH_RISK_ENTRY_TEMPLATE_TITLE
         + f"|revid={revision_id}|status={tpl(wiki_safe_text(template_status))}"
         + f"|reviewer={tpl(wiki_safe_text(record.get('manual_reviewer') or ''))}|timestamp={tpl(revision_iso)}"
         + f"|falsepos_available={'1' if false_positive_available else '0'}|falsepos_until={tpl(false_positive_until)}"
         + f"|background={tpl(background)}|risk_bg={tpl(risk_badge_bg)}|risk={risk:.0%}|date={tpl(compact_time)}"
+        + (f"|edit_summary={tpl(edit_summary)}" if edit_summary else "")
         + f"|cope_b_status={tpl(cope_b_status)}"
         + f"|article_title={tpl(wiki_safe_text(title))}|username={tpl(wiki_safe_text(username))}"
         + f"|byte_delta={tpl(int(byte_delta) if isinstance(byte_delta, (int, float)) and not isinstance(byte_delta, bool) else '')}|preview={tpl(preview)}"
@@ -16720,7 +16730,12 @@ def build_high_risk_entry_template_wikitext():
         '<span style="display:block; width:100%; box-sizing:border-box; padding:0.42em 0.35em; '
         'border:1px solid #8f1d1d; border-radius:4px; background:#b32424; color:#fff; '
         'font-weight:bold; text-align:center; line-height:1.15; white-space:nowrap">Bloquear</span>]</span></td>'
-        '</tr></table><br>{{#if:{{{preview|}}}|{{{preview}}}<br>}}'
+        '</tr></table><br>'
+        '{{#if:{{{edit_summary|}}}|<div class="telesgram-edit-summary" '
+        'style="margin:0 0 .45em; padding:.38em .55em; border:1px solid #a2a9b1; '
+        'background:#f8f9fa; color:#202122; overflow-wrap:anywhere">'
+        '<b>Sumário da edição</b><br>{{{edit_summary}}}</div>}}'
+        '{{#if:{{{preview|}}}|{{{preview}}}<br>}}'
         '<div style="display:flex; align-items:baseline; justify-content:space-between; gap:1em; '
         'flex-wrap:wrap"><small>\'\'\'Estado:\'\'\' {{{state|Pendente de revisão}}}</small>'
         '{{#if:{{{account_state|}}}|<small style="margin-left:auto; text-align:right; white-space:nowrap">'
