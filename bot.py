@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.22"
-BOT_BUILD = "4.2.22-shared-pending-counts"
+BOT_VERSION = "4.2.23"
+BOT_BUILD = "4.2.23-shared-pending-summary"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2182,7 +2182,9 @@ def process_wiki_write_queue_once():
                     item["publication_revision_ids"],
                     published_at=time.time(),
                 )
-            if item["title"] == WIKI_HIGH_RISK_TITLE:
+            if item["title"] == WIKI_HIGH_RISK_TITLE or (
+                item["title"] == WIKI_HIGH_RISK_SUMMARY_TITLE and not nochange
+            ):
                 purge_high_risk_main_page()
         return success
 
@@ -2794,6 +2796,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.23": "Faz o painel ler o resumo de pendências do Selet e renova o cache da lista após a publicação do resumo.",
     "4.2.22": "Unifica as contagens de pendências do painel e do Selet.",
     "4.2.21": "Verifica o Estado da lista a cada 20 minutos e só publica mudanças visíveis.",
     "4.2.20": "Prioriza a atualização do resumo de pendências do Selet e o atualiza após avaliações manuais.",
@@ -2925,6 +2928,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.23": ("FIX", "WIKI-UI"),
     "4.2.22": ("FIX", "WIKI-UI"),
     "4.2.21": ("WIKI-UI",),
     "4.2.20": ("FIX", "WIKI-UI"),
@@ -16734,7 +16738,7 @@ def build_high_risk_page(records, heading, introduction, include_dynamic_learnin
     ]
     if review_panel:
         lines.extend([
-            build_high_risk_review_panel(eligible),
+            build_high_risk_review_panel(),
             introduction,
             "",
             "Amarelo e vermelho: pendente · Azul: revisada.",
@@ -17652,16 +17656,14 @@ def build_review_panel_status():
     return label + "\n"
 
 
-def build_high_risk_review_panel(records):
-    counts = count_high_risk_pending(records)
-    total = sum(counts.values())
+def build_high_risk_review_panel():
     status = "{{" + WIKI_HIGH_RISK_PANEL_STATUS_TITLE + "}}"
     purge = "[{{fullurl:" + WIKI_HIGH_RISK_TITLE + "|action=purge}} Atualizar página]"
     lines = [
         '{| class="infobox plainlinks" style="width:18em;max-width:100%;float:right;margin:0 0 .7em 1em;"',
         '! style="text-align:center;" | Painel de revisão',
         "|-", f"| {status}<br />[[{WIKI_STATUS_TITLE}|Ver status completo]]",
-        "|-", f"| '''{total} pendentes''' · 🟡 {counts['amarelo']} · 🟠 {counts['laranja']} · 🔴 {counts['vermelho']}",
+        "|-", "| {{#invoke:TelesGramBot/Pendências|painel}}",
     ]
     lines.extend([
         "|-", f"| {purge} · [[{WIKI_HIGH_RISK_HELP_TITLE}|Ajuda para revisar]]",
