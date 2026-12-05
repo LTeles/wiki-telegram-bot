@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.25"
-BOT_BUILD = "4.2.25-card-edit-summary"
+BOT_VERSION = "4.2.27"
+BOT_BUILD = "4.2.27-private-visibility-review"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2801,6 +2801,8 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.27": "Disponibiliza no Telegram privado a lista de retiradas de conteúdo nos cards e avisos para administradores inscritos.",
+    "4.2.26": "Respeita a visibilidade pública dos sumários e dos diffs nos cards e registra retiradas no log interno.",
     "4.2.25": "Exibe o sumário original da edição em um bloco separado acima da prévia do diff nos cards de alto risco.",
     "4.2.24": "Sincroniza o resumo de pendências com os cards da última publicação confirmada da lista principal.",
     "4.2.23": "Faz o painel ler o resumo de pendências do Selet e renova o cache da lista após a publicação do resumo.",
@@ -2935,6 +2937,8 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.27": ("TG", "SEC"),
+    "4.2.26": ("SEC", "FIX"),
     "4.2.25": ("WIKI-UI",),
     "4.2.24": ("FIX", "WIKI-UI"),
     "4.2.23": ("FIX", "WIKI-UI"),
@@ -8121,11 +8125,16 @@ def page_deletion_worker():
             deleter = str(change.get("user") or "").strip() or None
 
             if title:
-                mark_pending_title_deleted(
-                    title,
-                    deleter=deleter,
-                    deleted_at=time.time(),
-                )
+                if change.get("log_action", "delete") == "delete":
+                    mark_pending_title_deleted(
+                        title,
+                        deleter=deleter,
+                        deleted_at=time.time(),
+                    )
+                if high_risk_publish_enabled():
+                    records = [record for record in ptwiki_publishable_high_risk_records()
+                               if page_title_key(record.get("title")) == page_title_key(title)]
+                    queue_high_risk_visibility_updates(records)
 
         except Exception as e:
             print("⚠️ Erro ao processar eliminação de página:", safe_exception(e))
@@ -13125,6 +13134,7 @@ def commands_message():
         "🧹 /revisarpendentes — revisa imediatamente os alertas pendentes.\n"
         "✅ /resolverfalso ID ou LINK — marca como concluído o ajuste de um falso positivo.\n"
         "✅ /resolverfalsonegativo ID — marca como concluído o ajuste de um falso negativo.\n\n"
+        "🔒 /visibilidade — lista e avisos de conteúdo retirado. Somente no privado, para administradores do canal.\n\n"
         "ℹ️ /start — apresentação do bot.\n"
         "📖 /comandos — mostra esta lista.\n\n"
         "🔐 Comandos que alteram o estado do bot e /revisarpendentes "
@@ -13234,6 +13244,11 @@ def process_telegram_command(message, from_channel=False):
         if remaining
         else ""
     )
+
+    if command == "/visibilidade":
+        if not from_channel and chat.get("type") == "private":
+            process_visibility_command(message, argument)
+        return
 
     if command in ("/padroes", "/aprendizado", "/analisepadrao", "/validacao"):
         if not is_target_channel(chat):
@@ -15547,17 +15562,15 @@ def handle_ptwiki_stream_change(change):
             if action in ("protect", "modify"):
                 handle_protection_event(change)
 
-        elif (
-            log_type == "delete"
-            and action == "delete"
-        ):
+        elif log_type == "delete" and action in {"delete", "revision"}:
             page_deletion_queue.put(change)
-            print(
-                "🗑️ Evento de eliminação de página:",
-                change.get("title"),
-                "| por:",
-                change.get("user")
-            )
+            if action == "delete":
+                print(
+                    "🗑️ Evento de eliminação de página:",
+                    change.get("title"),
+                    "| por:",
+                    change.get("user")
+                )
 
         return
 
@@ -16564,7 +16577,7 @@ def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True):
         except (TypeError, ValueError):
             pass
 
-    preview = high_risk_diff_excerpt(record)
+    preview = "" if record.get("wiki_hide_preview") or record.get("status") == "deleted" else high_risk_diff_excerpt(record)
     action, actor, _ = high_risk_action(record)
     record_status = record.get("status")
     false_positive_available = (high_risk_false_positive_is_available(record)
@@ -16615,7 +16628,7 @@ def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True):
         text = text.replace("{", "&#123;").replace("}", "&#125;")
         return text
 
-    edit_summary = " ".join(str(record.get("edit_comment") or "").split())
+    edit_summary = "" if record.get("wiki_hide_summary") else " ".join(str(record.get("edit_comment") or "").split())
     if edit_summary and edit_summary != "Sem resumo":
         # O sumário é texto do editor. Evite marcação wiki e autolinks.
         edit_summary = wiki_preview_spam_safe_text(wiki_safe_text(edit_summary)).replace("_", "&#95;").replace("~", "&#126;")
@@ -17174,8 +17187,12 @@ def _archive_approved_candidate(candidate):
     record["ptwiki_verification"] = candidate.get("decision")
     record["archive_date"] = high_risk_record_date(record)
     with high_risk_archive_lock:
-        if (high_risk_archive.get(revision_id) or {}).get("wiki_removed"):
+        previous = high_risk_archive.get(revision_id) or {}
+        if previous.get("wiki_removed"):
             return
+        for field in ("wiki_hide_summary", "wiki_hide_preview"):
+            if previous.get(field):
+                record[field] = previous[field]
         high_risk_archive[revision_id] = record
     save_high_risk_archive()
     queue_high_risk_daily_archive_update(
@@ -17469,6 +17486,216 @@ def revalidate_approved_high_risk_candidates(now=None):
     return ready
 
 
+VISIBILITY_REVIEW_FILE = data_path("ptwiki_card_visibility_review.json")
+visibility_review_lock = threading.Lock()
+
+
+def visibility_review_cases():
+    """Read both new and previously detected flags without copying hidden text."""
+    cases = {}
+    with high_risk_archive_lock:
+        for revision, record in high_risk_archive.items():
+            reasons = [
+                record[field] for field in ("wiki_hide_summary", "wiki_hide_preview")
+                if record.get(field)
+            ]
+            if str(revision).isdigit() and reasons:
+                cases[str(revision)] = (record.get("archive_date"), reasons)
+    return cases
+
+
+def visibility_case_line(revision, case):
+    day, reasons = case
+    labels = {
+        "sumario_indisponivel_ao_publico": "sumário indisponível",
+        "pagina_eliminada": "prévia retirada após eliminação da página",
+        "diff_indisponivel_ao_publico": "prévia do diff indisponível",
+    }
+    description = " e ".join(labels.get(reason, "conteúdo retirado") for reason in reasons)
+    if isinstance(day, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
+        archive = quote((WIKI_HIGH_RISK_ARCHIVE_PREFIX + day).replace(" ", "_"), safe=":/")
+        link = f'https://pt.wikipedia.org/wiki/{archive}#revisao-{revision}'
+        return f'• <a href="{link}">Revisão {revision} · {day} UTC</a> — {description}'
+    return f"• Revisão {revision} — {description}"
+
+
+def process_visibility_command(message, argument):
+    chat_id = message["chat"]["id"]
+    actor = (message.get("from") or {}).get("id")
+    if actor != chat_id or not telegram_user_is_channel_admin(actor):
+        send_telegram_message("Disponível no privado para administradores do canal.", chat_id=chat_id)
+        return
+    cases = visibility_review_cases()
+    parts = argument.casefold().split()
+    usage = ("Use /visibilidade para listar, /visibilidade 2 para ver outra página, "
+             "/visibilidade avisar ou /visibilidade silenciar para controlar avisos, "
+             "e /visibilidade revisto ID para dar baixa.")
+    with visibility_review_lock:
+        state = load_json(VISIBILITY_REVIEW_FILE, {})
+        reviewed = state.setdefault("reviewed", {})
+        subscriptions = state.setdefault("subscriptions", {})
+        if parts in (["avisar"], ["silenciar"]):
+            subscription = subscriptions.setdefault(str(actor), {})
+            subscription["enabled"] = parts == ["avisar"]
+            atomic_write_json(VISIBILITY_REVIEW_FILE, state)
+            response = ("Avisos privados ativados para pendências de visibilidade."
+                        if subscription["enabled"] else "Avisos privados silenciados.")
+        elif len(parts) == 2 and parts[0] == "revisto":
+            revision = parts[1]
+            if revision in cases:
+                reviewed[revision] = cases[revision][1]
+                atomic_write_json(VISIBILITY_REVIEW_FILE, state)
+                response = f"Revisão {revision} marcada como checada."
+            else:
+                response = "Essa revisão não tem retirada registrada."
+        elif not parts or (len(parts) == 1 and re.fullmatch(r"[1-9][0-9]{0,6}", parts[0])):
+            pending = sorted(
+                (revision for revision, (_, reasons) in cases.items() if reviewed.get(revision) != reasons),
+                key=int, reverse=True,
+            )
+            page = int(parts[0]) if parts else 1
+            last = max(1, (len(pending) + 7) // 8)
+            if not pending:
+                response = "Nenhuma retirada de conteúdo aguarda checagem."
+            elif page > last:
+                response = f"Página inexistente. Use /visibilidade {last}."
+            else:
+                ids = pending[(page - 1) * 8:page * 8]
+                response = "\n".join([
+                    f"<b>Retiradas a checar</b> · {len(pending)} · página {page}/{last}",
+                    *(visibility_case_line(revision, cases[revision]) for revision in ids),
+                    "Use /visibilidade revisto ID depois de checar.",
+                ])
+        else:
+            response = usage
+    send_telegram_message(response, chat_id=chat_id, parse_mode="HTML")
+
+
+def visibility_notice_cycle():
+    with visibility_review_lock:
+        state = load_json(VISIBILITY_REVIEW_FILE, {})
+    subscriptions = state.get("subscriptions", {})
+    enabled = [actor for actor, settings in subscriptions.items() if settings.get("enabled")]
+    if not enabled:
+        return
+    cases = visibility_review_cases()
+    reviewed = state.get("reviewed", {})
+    for actor in enabled:
+        sent = subscriptions[actor].get("notified", {})
+        fresh = {
+            revision: reasons for revision, (_, reasons) in cases.items()
+            if reviewed.get(revision) != reasons and sent.get(revision) != reasons
+        }
+        if not fresh or not telegram_user_is_channel_admin(int(actor)):
+            continue
+        sample = sorted(fresh, key=int, reverse=True)[:4]
+        notice = "\n".join([
+            f"🔒 <b>{len(fresh)} retirada(s) de conteúdo a checar</b>",
+            *(visibility_case_line(revision, cases[revision]) for revision in sample),
+            "Abra /visibilidade para ver a lista de pendências.",
+        ])
+        if send_telegram_message(notice, chat_id=int(actor), parse_mode="HTML"):
+            with visibility_review_lock:
+                current = load_json(VISIBILITY_REVIEW_FILE, {})
+                settings = current.get("subscriptions", {}).get(actor)
+                if settings is not None:
+                    settings.setdefault("notified", {}).update(fresh)
+                    atomic_write_json(VISIBILITY_REVIEW_FILE, current)
+
+
+def visibility_notice_worker():
+    while True:
+        try:
+            visibility_notice_cycle()
+        except Exception as exc:
+            print("⚠️ Avisos privados de visibilidade:", safe_exception(exc))
+        time.sleep(30)
+
+
+def public_high_risk_revisions(revision_ids):
+    revisions = {}
+    ordered = sorted(set(revision_ids))
+    for start in range(0, len(ordered), 50):
+        batch = ordered[start:start + 50]
+        _, data = wikimedia_api_get({
+            "action": "query", "format": "json", "formatversion": 2,
+            "prop": "revisions", "revids": "|".join(map(str, batch)),
+            "rvprop": "ids|comment|sha1",
+        }, timeout=15, require_auth_when_available=False)
+        query = data.get("query")
+        if not isinstance(query, dict) or data.get("error") or data.get("continue"):
+            raise RuntimeError("Não foi possível verificar a visibilidade pública das revisões")
+        revisions.update({
+            rev["revid"]: rev
+            for page in query.get("pages", [])
+            for rev in page.get("revisions", [])
+        })
+    return revisions
+
+
+def refresh_high_risk_card_visibility(records):
+    """Checks both sides of a diff as a logged-out reader."""
+    candidates = [
+        record for record in records if not record.get("wiki_removed") and (
+            (not record.get("wiki_hide_summary") and record.get("edit_comment") not in (None, "", "Sem resumo"))
+            or (not record.get("wiki_hide_preview") and (record.get("diff_added") or record.get("diff_removed")))
+        )
+    ]
+    revisions = public_high_risk_revisions(int(record["revision_id"]) for record in candidates)
+    parents = public_high_risk_revisions(
+        revisions[int(record["revision_id"])]["parentid"]
+        for record in candidates
+        if revisions.get(int(record["revision_id"]), {}).get("sha1")
+        and revisions[int(record["revision_id"])].get("parentid")
+        and not record.get("wiki_hide_preview")
+        and (record.get("diff_added") or record.get("diff_removed"))
+    )
+    changed = []
+    with high_risk_archive_lock:
+        for record in candidates:
+            revision_id = int(record["revision_id"])
+            revision = revisions.get(revision_id, {})
+            parent_id = revision.get("parentid")
+            hidden = {}
+            if record.get("edit_comment") not in (None, "", "Sem resumo") and (
+                "comment" not in revision or "commenthidden" in revision or "suppressed" in revision
+            ):
+                hidden["wiki_hide_summary"] = "sumario_indisponivel_ao_publico"
+            if (record.get("diff_added") or record.get("diff_removed")) and (
+                record.get("status") == "deleted"
+                or not revision.get("sha1") or "sha1hidden" in revision or "texthidden" in revision
+                or "suppressed" in revision or parent_id and (
+                    not parents.get(parent_id, {}).get("sha1")
+                    or "sha1hidden" in parents[parent_id] or "texthidden" in parents[parent_id]
+                    or "suppressed" in parents[parent_id]
+                )
+            ):
+                hidden["wiki_hide_preview"] = (
+                    "pagina_eliminada" if record.get("status") == "deleted" else "diff_indisponivel_ao_publico"
+                )
+            archived = high_risk_archive.get(str(revision_id))
+            for field, reason in hidden.items():
+                record[field] = reason
+                if archived is not None and not archived.get(field):
+                    archived[field] = reason
+                    changed.append((revision_id, archived.get("archive_date"), reason))
+            if archived is not None:
+                for field in ("wiki_hide_summary", "wiki_hide_preview"):
+                    if archived.get(field):
+                        record[field] = archived[field]
+        if changed:
+            save_high_risk_archive()
+    for revision_id, day, reason in changed:
+        print("🔒 CARD_VISIBILIDADE | revisão:", revision_id, "| arquivo UTC:", day or "—",
+              "| motivo:", reason, "| revisar histórico do card, se necessário", flush=True)
+    return {day for _, day, _ in changed if day}
+
+
+def queue_high_risk_visibility_updates(records):
+    for day in sorted(refresh_high_risk_card_visibility(records)):
+        queue_high_risk_daily_archive_update(day, "Retirando conteúdo indisponível em revisões de alto risco")
+
+
 def prepare_high_risk_write_item(item):
     """Refresh candidate-bearing text at the last safe point before an API edit."""
     if item.get("write_class") != "high_risk":
@@ -17481,6 +17708,7 @@ def prepare_high_risk_write_item(item):
     if title == WIKI_HIGH_RISK_TITLE:
         main_records = current_high_risk_main_page_records()
         eligible = select_high_risk_records(main_records)
+        refresh_high_risk_card_visibility(eligible)
         prepared["text"] = build_high_risk_wikitext(records=eligible)
         prepared["main_counts"] = count_high_risk_pending(eligible)
         prepared["publication_revision_ids"] = [record["revision_id"] for record in eligible]
@@ -17497,7 +17725,8 @@ def prepare_high_risk_write_item(item):
         except ValueError:
             valid_day = False
         if valid_day:
-            day_records = [record for record in archived if record.get("archive_date") == day]
+            day_records = select_high_risk_records([record for record in archived if record.get("archive_date") == day])
+            refresh_high_risk_card_visibility(day_records)
             prepared["text"] = build_high_risk_daily_wikitext(day, day_records)
             prepared["publication_revision_ids"] = [
                 record["revision_id"] for record in select_high_risk_records(day_records)
@@ -18536,6 +18765,7 @@ def ptwiki_high_risk_worker():
     last_manual_review_check = 0.0
     last_archive_reconcile = 0.0
     restored_removals = False
+    visibility_cursor = 0
     while True:
         try:
             if time.time() - last_manual_review_check >= HIGH_RISK_MANUAL_REVIEW_INTERVAL_SECONDS:
@@ -18544,6 +18774,18 @@ def ptwiki_high_risk_worker():
                 last_manual_review_check = time.time()
             process_due_high_risk_candidates()
             queue_high_risk_wiki_pages()
+            if high_risk_publish_enabled() and not high_risk_writing_paused():
+                records = sorted(
+                    (record for record in ptwiki_publishable_high_risk_records()
+                     if record.get("revision_id") and not record.get("wiki_removed")),
+                    key=lambda record: int(record["revision_id"]),
+                )
+                batch = [record for record in records if int(record["revision_id"]) > visibility_cursor][:50]
+                if not batch:
+                    batch = records[:50]
+                if batch:
+                    queue_high_risk_visibility_updates(batch)
+                    visibility_cursor = int(batch[-1]["revision_id"])
             if not restored_removals and high_risk_publish_enabled() and not high_risk_writing_paused():
                 with high_risk_archive_lock:
                     removed = [
@@ -19217,6 +19459,7 @@ def main():
         ("pending-alerts-summary", pending_alerts_summary_scheduler),
         ("pending-resolution-reconciliation", pending_resolution_reconciliation_scheduler),
         ("ptwiki-high-risk-delay", ptwiki_high_risk_worker),
+        ("visibility-notices", visibility_notice_worker),
         ("pattern-publication", pattern_publication_worker),
         ("manual-review-http", manual_review_http_server),
     ]
