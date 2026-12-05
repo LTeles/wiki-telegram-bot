@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.27"
-BOT_BUILD = "4.2.27-private-visibility-review"
+BOT_VERSION = "4.2.28"
+BOT_BUILD = "4.2.28-visibility-history-links"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2034,6 +2034,14 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
             if context.get("timestamp"):
                 payload["basetimestamp"] = context["timestamp"]
         payload["createonly" if create else "nocreate"] = 1
+        visibility_history = {}
+        day = high_risk_archive_day_from_title(title)
+        if exists and day:
+            try:
+                visibility_history = visibility_archive_removals(day, context["revid"], wikitext)
+            except Exception as exc:
+                # A ausência do link histórico não deve impedir a limpeza.
+                print("⚠️ Histórico de visibilidade indisponível:", type(exc).__name__)
         response = wikimedia_session.post(WIKIPEDIA_API, data=payload, timeout=35)
         response.raise_for_status()
         data = response.json()
@@ -2071,6 +2079,11 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
                 "API edit retornou Success sem nochange nem newrevid: "
                 + str(edit_result)
             )
+        if visibility_history:
+            try:
+                save_visibility_archive_removals(visibility_history, context["revid"])
+            except Exception as exc:
+                print("⚠️ Falha ao guardar a referência da versão anterior:", type(exc).__name__)
         return {"nochange": False, "newrevid": new_revision_id}
 
 
@@ -2801,6 +2814,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.28": "Mostra o título da página nos avisos privados e vincula a versão anterior do arquivo quando a retirada é confirmada.",
     "4.2.27": "Disponibiliza no Telegram privado a lista de retiradas de conteúdo nos cards e avisos para administradores inscritos.",
     "4.2.26": "Respeita a visibilidade pública dos sumários e dos diffs nos cards e registra retiradas no log interno.",
     "4.2.25": "Exibe o sumário original da edição em um bloco separado acima da prévia do diff nos cards de alto risco.",
@@ -2937,6 +2951,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.28": ("TG", "SEC"),
     "4.2.27": ("TG", "SEC"),
     "4.2.26": ("SEC", "FIX"),
     "4.2.25": ("WIKI-UI",),
@@ -17190,7 +17205,7 @@ def _archive_approved_candidate(candidate):
         previous = high_risk_archive.get(revision_id) or {}
         if previous.get("wiki_removed"):
             return
-        for field in ("wiki_hide_summary", "wiki_hide_preview"):
+        for field in ("wiki_hide_summary", "wiki_hide_preview", "wiki_visibility_oldids"):
             if previous.get(field):
                 record[field] = previous[field]
         high_risk_archive[revision_id] = record
@@ -17490,6 +17505,50 @@ VISIBILITY_REVIEW_FILE = data_path("ptwiki_card_visibility_review.json")
 visibility_review_lock = threading.Lock()
 
 
+def visibility_archive_removals(day, base_revid, new_text):
+    fields = {"wiki_hide_summary": "edit_summary", "wiki_hide_preview": "preview"}
+    with high_risk_archive_lock:
+        flagged = {
+            str(revision): {parameter for flag, parameter in fields.items() if record.get(flag)}
+            for revision, record in high_risk_archive.items() if record.get("archive_date") == day
+        }
+    flagged = {revision: params for revision, params in flagged.items() if params}
+    if not flagged:
+        return {}
+
+    def card_fields(text):
+        cards = {}
+        prefix = "{{" + WIKI_HIGH_RISK_ENTRY_TEMPLATE_TITLE + "|revid="
+        for line in text.splitlines():
+            if not line.startswith(prefix):
+                continue
+            revision, _, parameters = line[len(prefix):].partition("|")
+            if revision in flagged:
+                cards[revision] = {
+                    name for name in flagged[revision]
+                    if re.search(r"\|" + name + r"=[^|}]+", "|" + parameters)
+                }
+        return cards
+
+    previous = _revision_content_for_diff(base_revid, missing=None)
+    if previous is None:
+        return {}
+    after = card_fields(new_text)
+    removed = {revision: params - after.get(revision, set()) for revision, params in card_fields(previous).items()}
+    return {revision: params for revision, params in removed.items() if params}
+
+
+def save_visibility_archive_removals(removals, base_revid):
+    with high_risk_archive_lock:
+        for revision, params in removals.items():
+            record = high_risk_archive.get(revision)
+            if record is not None:
+                record.setdefault("wiki_visibility_oldids", {}).update(
+                    {parameter: base_revid for parameter in params}
+                )
+        save_high_risk_archive()
+
+
 def visibility_review_cases():
     """Read both new and previously detected flags without copying hidden text."""
     cases = {}
@@ -17500,23 +17559,34 @@ def visibility_review_cases():
                 if record.get(field)
             ]
             if str(revision).isdigit() and reasons:
-                cases[str(revision)] = (record.get("archive_date"), reasons)
+                cases[str(revision)] = (
+                    record.get("archive_date"), reasons, record.get("title"),
+                    tuple(sorted(set((record.get("wiki_visibility_oldids") or {}).values()))),
+                )
     return cases
 
 
 def visibility_case_line(revision, case):
-    day, reasons = case
+    day, reasons, title, oldids = case
     labels = {
         "sumario_indisponivel_ao_publico": "sumário indisponível",
         "pagina_eliminada": "prévia retirada após eliminação da página",
         "diff_indisponivel_ao_publico": "prévia do diff indisponível",
     }
     description = " e ".join(labels.get(reason, "conteúdo retirado") for reason in reasons)
+    article = html.escape(" ".join(str(title or "Página sem título registrado").split())[:180])
+    line = f"• <b>{article}</b> · revisão {revision} — {description}"
     if isinstance(day, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
         archive = quote((WIKI_HIGH_RISK_ARCHIVE_PREFIX + day).replace(" ", "_"), safe=":/")
-        link = f'https://pt.wikipedia.org/wiki/{archive}#revisao-{revision}'
-        return f'• <a href="{link}">Revisão {revision} · {day} UTC</a> — {description}'
-    return f"• Revisão {revision} — {description}"
+        url = f"https://pt.wikipedia.org/wiki/{archive}"
+        anchor = f"#revisao-{revision}"
+        links = [f'<a href="{url}{anchor}">Card · {day} UTC</a>',
+                 f'<a href="{url}?action=history">Histórico do arquivo</a>']
+        for oldid in oldids:
+            if isinstance(oldid, int) and oldid > 0:
+                links.append(f'<a href="https://pt.wikipedia.org/w/index.php?oldid={oldid}{anchor}">Antes da retirada · {oldid}</a>')
+        return line + "\n" + " · ".join(links)
+    return line
 
 
 def process_visibility_command(message, argument):
@@ -17529,7 +17599,7 @@ def process_visibility_command(message, argument):
     parts = argument.casefold().split()
     usage = ("Use /visibilidade para listar, /visibilidade 2 para ver outra página, "
              "/visibilidade avisar ou /visibilidade silenciar para controlar avisos, "
-             "e /visibilidade revisto ID para dar baixa.")
+             "/visibilidade ver ID para abrir um caso, e /visibilidade revisto ID para dar baixa.")
     with visibility_review_lock:
         state = load_json(VISIBILITY_REVIEW_FILE, {})
         reviewed = state.setdefault("reviewed", {})
@@ -17540,6 +17610,9 @@ def process_visibility_command(message, argument):
             atomic_write_json(VISIBILITY_REVIEW_FILE, state)
             response = ("Avisos privados ativados para pendências de visibilidade."
                         if subscription["enabled"] else "Avisos privados silenciados.")
+        elif len(parts) == 2 and parts[0] == "ver":
+            case = cases.get(parts[1])
+            response = visibility_case_line(parts[1], case) if case else "Essa revisão não tem retirada registrada."
         elif len(parts) == 2 and parts[0] == "revisto":
             revision = parts[1]
             if revision in cases:
@@ -17550,7 +17623,7 @@ def process_visibility_command(message, argument):
                 response = "Essa revisão não tem retirada registrada."
         elif not parts or (len(parts) == 1 and re.fullmatch(r"[1-9][0-9]{0,6}", parts[0])):
             pending = sorted(
-                (revision for revision, (_, reasons) in cases.items() if reviewed.get(revision) != reasons),
+                (revision for revision, case in cases.items() if reviewed.get(revision) != case[1]),
                 key=int, reverse=True,
             )
             page = int(parts[0]) if parts else 1
@@ -17583,8 +17656,8 @@ def visibility_notice_cycle():
     for actor in enabled:
         sent = subscriptions[actor].get("notified", {})
         fresh = {
-            revision: reasons for revision, (_, reasons) in cases.items()
-            if reviewed.get(revision) != reasons and sent.get(revision) != reasons
+            revision: case[1] for revision, case in cases.items()
+            if reviewed.get(revision) != case[1] and sent.get(revision) != case[1]
         }
         if not fresh or not telegram_user_is_channel_admin(int(actor)):
             continue
