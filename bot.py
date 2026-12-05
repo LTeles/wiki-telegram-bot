@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.30"
-BOT_BUILD = "4.2.30-explicit-summary-hiding"
+BOT_VERSION = "4.2.31"
+BOT_BUILD = "4.2.31-visibility-bulk-review"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2814,6 +2814,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.31": "Adiciona /visto demais para dar baixa em lote nas pendências sem sumário ocultado explicitamente.",
     "4.2.30": "Distingue a ocultação explícita do sumário da indisponibilidade decorrente de eliminação.",
     "4.2.29": "Limita avisos privados a sumários ocultados e adiciona /visto para dar baixa.",
     "4.2.28": "Mostra o título da página nos avisos privados e vincula a versão anterior do arquivo quando a retirada é confirmada.",
@@ -2953,6 +2954,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.31": ("TG",),
     "4.2.30": ("TG", "FIX"),
     "4.2.29": ("TG",),
     "4.2.28": ("TG", "SEC"),
@@ -13154,7 +13156,7 @@ def commands_message():
         "✅ /resolverfalso ID ou LINK — marca como concluído o ajuste de um falso positivo.\n"
         "✅ /resolverfalsonegativo ID — marca como concluído o ajuste de um falso negativo.\n\n"
         "🔒 /visibilidade — lista retiradas e configura avisos de sumários ocultados.\n"
-        "✅ /visto ID — marca uma retirada como checada. Ambos no privado, para administradores do canal.\n\n"
+        "✅ /visto ID — dá baixa em um caso. /visto demais — dá baixa em lote, preservando sumários ocultados. Comandos privados para administradores.\n\n"
         "ℹ️ /start — apresentação do bot.\n"
         "📖 /comandos — mostra esta lista.\n\n"
         "🔐 Comandos que alteram o estado do bot e /revisarpendentes "
@@ -17595,6 +17597,34 @@ def visibility_case_line(revision, case):
     return line
 
 
+def mark_visibility_other_cases_seen(cases):
+    with visibility_review_lock:
+        already_reviewed = load_json(VISIBILITY_REVIEW_FILE, {}).get("reviewed", {})
+    candidates = {
+        revision: reasons for revision, (_, reasons, _, _) in cases.items()
+        if "sumario_ocultado_explicitamente" not in reasons
+        and already_reviewed.get(revision) != reasons
+    }
+    # Os registros anteriores à 4.2.30 não distinguem ausência de ocultação.
+    legacy_ids = {
+        int(revision) for revision, reasons in candidates.items()
+        if "sumario_indisponivel_ao_publico" in reasons
+    }
+    legacy = public_high_risk_revisions(legacy_ids)
+    with visibility_review_lock:
+        state = load_json(VISIBILITY_REVIEW_FILE, {})
+        reviewed = state.setdefault("reviewed", {})
+        completed = {
+            revision: reasons for revision, reasons in candidates.items()
+            if "commenthidden" not in legacy.get(int(revision), {})
+            and reviewed.get(revision) != reasons
+        }
+        if completed:
+            reviewed.update(completed)
+            atomic_write_json(VISIBILITY_REVIEW_FILE, state)
+    return len(completed)
+
+
 def process_visibility_command(message, argument, *, mark_seen=False):
     chat_id = message["chat"]["id"]
     actor = (message.get("from") or {}).get("id")
@@ -17603,9 +17633,18 @@ def process_visibility_command(message, argument, *, mark_seen=False):
         return
     cases = visibility_review_cases()
     parts = argument.casefold().split()
+    if mark_seen and parts == ["demais"]:
+        try:
+            count = mark_visibility_other_cases_seen(cases)
+            response = f"Baixa em lote concluída: {count} caso(s). Consulte os restantes com /visibilidade."
+        except Exception as exc:
+            print("⚠️ Falha na baixa em lote da visibilidade:", type(exc).__name__)
+            response = "Não foi possível concluir a baixa em lote. Tente /visto demais novamente."
+        send_telegram_message(response, chat_id=chat_id)
+        return
     usage = ("Use /visibilidade para listar, /visibilidade 2 para ver outra página, "
              "/visibilidade avisar ou /visibilidade silenciar para controlar avisos, "
-             "/visibilidade ver ID para abrir um caso, e /visto ID para dar baixa.")
+             "/visibilidade ver ID para abrir um caso, /visto ID para dar baixa em um caso, ou /visto demais para baixa em lote.")
     with visibility_review_lock:
         state = load_json(VISIBILITY_REVIEW_FILE, {})
         reviewed = state.setdefault("reviewed", {})
@@ -17613,7 +17652,7 @@ def process_visibility_command(message, argument, *, mark_seen=False):
         if mark_seen:
             revision = parts[0] if len(parts) == 1 else ""
             if not re.fullmatch(r"[0-9]+", revision):
-                response = "Use /visto seguido do ID da revisão original."
+                response = "Use /visto ID para um caso ou /visto demais para baixa em lote."
             elif revision in cases:
                 reviewed[revision] = cases[revision][1]
                 atomic_write_json(VISIBILITY_REVIEW_FILE, state)
@@ -17645,7 +17684,7 @@ def process_visibility_command(message, argument, *, mark_seen=False):
                 response = "\n".join([
                     f"<b>Retiradas a checar</b> · {len(pending)} · página {page}/{last}",
                     *(visibility_case_line(revision, cases[revision]) for revision in ids),
-                    "Use /visto ID depois de checar.",
+                    "Use /visto ID para dar baixa em um caso ou /visto demais para os casos sem ocultação explícita.",
                 ])
         else:
             response = usage
