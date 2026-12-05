@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.29"
-BOT_BUILD = "4.2.29-hidden-summary-notices"
+BOT_VERSION = "4.2.30"
+BOT_BUILD = "4.2.30-explicit-summary-hiding"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2814,6 +2814,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.30": "Distingue a ocultação explícita do sumário da indisponibilidade decorrente de eliminação.",
     "4.2.29": "Limita avisos privados a sumários ocultados e adiciona /visto para dar baixa.",
     "4.2.28": "Mostra o título da página nos avisos privados e vincula a versão anterior do arquivo quando a retirada é confirmada.",
     "4.2.27": "Disponibiliza no Telegram privado a lista de retiradas de conteúdo nos cards e avisos para administradores inscritos.",
@@ -2952,6 +2953,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.30": ("TG", "FIX"),
     "4.2.29": ("TG",),
     "4.2.28": ("TG", "SEC"),
     "4.2.27": ("TG", "SEC"),
@@ -17573,6 +17575,7 @@ def visibility_case_line(revision, case):
     day, reasons, title, oldids = case
     labels = {
         "sumario_indisponivel_ao_publico": "sumário indisponível",
+        "sumario_ocultado_explicitamente": "sumário ocultado",
         "pagina_eliminada": "prévia retirada após eliminação da página",
         "diff_indisponivel_ao_publico": "prévia do diff indisponível",
     }
@@ -17658,7 +17661,8 @@ def visibility_notice_cycle():
         return
     cases = visibility_review_cases()
     reviewed = state.get("reviewed", {})
-    reason = "sumario_indisponivel_ao_publico"
+    reason = "sumario_ocultado_explicitamente"
+    current_visibility = {}
     for actor in enabled:
         sent = subscriptions[actor].get("notified", {})
         fresh = {
@@ -17667,6 +17671,17 @@ def visibility_notice_cycle():
             and reason not in sent.get(revision, [])
         }
         if not fresh or not telegram_user_is_channel_admin(int(actor)):
+            continue
+        # A revisão pode ter sido eliminada entre a detecção e o envio.
+        unchecked = {int(revision) for revision in fresh} - current_visibility.keys()
+        if unchecked:
+            public = public_high_risk_revisions(unchecked)
+            current_visibility.update({
+                revision: "commenthidden" in public.get(revision, {})
+                for revision in unchecked
+            })
+        fresh = {revision: reasons for revision, reasons in fresh.items() if current_visibility[int(revision)]}
+        if not fresh:
             continue
         sample = sorted(fresh, key=int, reverse=True)[:4]
         lines = []
@@ -17745,7 +17760,11 @@ def refresh_high_risk_card_visibility(records):
             if record.get("edit_comment") not in (None, "", "Sem resumo") and (
                 "comment" not in revision or "commenthidden" in revision or "suppressed" in revision
             ):
-                hidden["wiki_hide_summary"] = "sumario_indisponivel_ao_publico"
+                hidden["wiki_hide_summary"] = (
+                    "sumario_ocultado_explicitamente"
+                    if "commenthidden" in revision and record.get("status") != "deleted"
+                    else "sumario_indisponivel_ao_publico"
+                )
             if (record.get("diff_added") or record.get("diff_removed")) and (
                 record.get("status") == "deleted"
                 or not revision.get("sha1") or "sha1hidden" in revision or "texthidden" in revision
