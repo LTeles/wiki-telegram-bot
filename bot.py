@@ -38,8 +38,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.28"
-BOT_BUILD = "4.2.28-visibility-history-links"
+BOT_VERSION = "4.2.29"
+BOT_BUILD = "4.2.29-hidden-summary-notices"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2814,6 +2814,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.29": "Limita avisos privados a sumários ocultados e adiciona /visto para dar baixa.",
     "4.2.28": "Mostra o título da página nos avisos privados e vincula a versão anterior do arquivo quando a retirada é confirmada.",
     "4.2.27": "Disponibiliza no Telegram privado a lista de retiradas de conteúdo nos cards e avisos para administradores inscritos.",
     "4.2.26": "Respeita a visibilidade pública dos sumários e dos diffs nos cards e registra retiradas no log interno.",
@@ -2951,6 +2952,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.29": ("TG",),
     "4.2.28": ("TG", "SEC"),
     "4.2.27": ("TG", "SEC"),
     "4.2.26": ("SEC", "FIX"),
@@ -13149,7 +13151,8 @@ def commands_message():
         "🧹 /revisarpendentes — revisa imediatamente os alertas pendentes.\n"
         "✅ /resolverfalso ID ou LINK — marca como concluído o ajuste de um falso positivo.\n"
         "✅ /resolverfalsonegativo ID — marca como concluído o ajuste de um falso negativo.\n\n"
-        "🔒 /visibilidade — lista e avisos de conteúdo retirado. Somente no privado, para administradores do canal.\n\n"
+        "🔒 /visibilidade — lista retiradas e configura avisos de sumários ocultados.\n"
+        "✅ /visto ID — marca uma retirada como checada. Ambos no privado, para administradores do canal.\n\n"
         "ℹ️ /start — apresentação do bot.\n"
         "📖 /comandos — mostra esta lista.\n\n"
         "🔐 Comandos que alteram o estado do bot e /revisarpendentes "
@@ -13260,9 +13263,9 @@ def process_telegram_command(message, from_channel=False):
         else ""
     )
 
-    if command == "/visibilidade":
+    if command in ("/visibilidade", "/visto"):
         if not from_channel and chat.get("type") == "private":
-            process_visibility_command(message, argument)
+            process_visibility_command(message, argument, mark_seen=command == "/visto")
         return
 
     if command in ("/padroes", "/aprendizado", "/analisepadrao", "/validacao"):
@@ -17561,7 +17564,7 @@ def visibility_review_cases():
             if str(revision).isdigit() and reasons:
                 cases[str(revision)] = (
                     record.get("archive_date"), reasons, record.get("title"),
-                    tuple(sorted(set((record.get("wiki_visibility_oldids") or {}).values()))),
+                    dict(record.get("wiki_visibility_oldids") or {}),
                 )
     return cases
 
@@ -17582,14 +17585,14 @@ def visibility_case_line(revision, case):
         anchor = f"#revisao-{revision}"
         links = [f'<a href="{url}{anchor}">Card · {day} UTC</a>',
                  f'<a href="{url}?action=history">Histórico do arquivo</a>']
-        for oldid in oldids:
+        for oldid in sorted(set(oldids.values())):
             if isinstance(oldid, int) and oldid > 0:
                 links.append(f'<a href="https://pt.wikipedia.org/w/index.php?oldid={oldid}{anchor}">Antes da retirada · {oldid}</a>')
         return line + "\n" + " · ".join(links)
     return line
 
 
-def process_visibility_command(message, argument):
+def process_visibility_command(message, argument, *, mark_seen=False):
     chat_id = message["chat"]["id"]
     actor = (message.get("from") or {}).get("id")
     if actor != chat_id or not telegram_user_is_channel_admin(actor):
@@ -17599,28 +17602,30 @@ def process_visibility_command(message, argument):
     parts = argument.casefold().split()
     usage = ("Use /visibilidade para listar, /visibilidade 2 para ver outra página, "
              "/visibilidade avisar ou /visibilidade silenciar para controlar avisos, "
-             "/visibilidade ver ID para abrir um caso, e /visibilidade revisto ID para dar baixa.")
+             "/visibilidade ver ID para abrir um caso, e /visto ID para dar baixa.")
     with visibility_review_lock:
         state = load_json(VISIBILITY_REVIEW_FILE, {})
         reviewed = state.setdefault("reviewed", {})
         subscriptions = state.setdefault("subscriptions", {})
-        if parts in (["avisar"], ["silenciar"]):
-            subscription = subscriptions.setdefault(str(actor), {})
-            subscription["enabled"] = parts == ["avisar"]
-            atomic_write_json(VISIBILITY_REVIEW_FILE, state)
-            response = ("Avisos privados ativados para pendências de visibilidade."
-                        if subscription["enabled"] else "Avisos privados silenciados.")
-        elif len(parts) == 2 and parts[0] == "ver":
-            case = cases.get(parts[1])
-            response = visibility_case_line(parts[1], case) if case else "Essa revisão não tem retirada registrada."
-        elif len(parts) == 2 and parts[0] == "revisto":
-            revision = parts[1]
-            if revision in cases:
+        if mark_seen:
+            revision = parts[0] if len(parts) == 1 else ""
+            if not re.fullmatch(r"[0-9]+", revision):
+                response = "Use /visto seguido do ID da revisão original."
+            elif revision in cases:
                 reviewed[revision] = cases[revision][1]
                 atomic_write_json(VISIBILITY_REVIEW_FILE, state)
                 response = f"Revisão {revision} marcada como checada."
             else:
                 response = "Essa revisão não tem retirada registrada."
+        elif parts in (["avisar"], ["silenciar"]):
+            subscription = subscriptions.setdefault(str(actor), {})
+            subscription["enabled"] = parts == ["avisar"]
+            atomic_write_json(VISIBILITY_REVIEW_FILE, state)
+            response = ("Avisos privados ativados para sumários ocultados."
+                        if subscription["enabled"] else "Avisos privados silenciados.")
+        elif len(parts) == 2 and parts[0] == "ver":
+            case = cases.get(parts[1])
+            response = visibility_case_line(parts[1], case) if case else "Essa revisão não tem retirada registrada."
         elif not parts or (len(parts) == 1 and re.fullmatch(r"[1-9][0-9]{0,6}", parts[0])):
             pending = sorted(
                 (revision for revision, case in cases.items() if reviewed.get(revision) != case[1]),
@@ -17637,7 +17642,7 @@ def process_visibility_command(message, argument):
                 response = "\n".join([
                     f"<b>Retiradas a checar</b> · {len(pending)} · página {page}/{last}",
                     *(visibility_case_line(revision, cases[revision]) for revision in ids),
-                    "Use /visibilidade revisto ID depois de checar.",
+                    "Use /visto ID depois de checar.",
                 ])
         else:
             response = usage
@@ -17653,18 +17658,25 @@ def visibility_notice_cycle():
         return
     cases = visibility_review_cases()
     reviewed = state.get("reviewed", {})
+    reason = "sumario_indisponivel_ao_publico"
     for actor in enabled:
         sent = subscriptions[actor].get("notified", {})
         fresh = {
-            revision: case[1] for revision, case in cases.items()
-            if reviewed.get(revision) != case[1] and sent.get(revision) != case[1]
+            revision: [reason] for revision, case in cases.items()
+            if reason in case[1] and reason not in reviewed.get(revision, [])
+            and reason not in sent.get(revision, [])
         }
         if not fresh or not telegram_user_is_channel_admin(int(actor)):
             continue
         sample = sorted(fresh, key=int, reverse=True)[:4]
+        lines = []
+        for revision in sample:
+            day, _, title, oldids = cases[revision]
+            summary_oldid = {"edit_summary": oldids["edit_summary"]} if "edit_summary" in oldids else {}
+            lines.append(visibility_case_line(revision, (day, [reason], title, summary_oldid)))
         notice = "\n".join([
-            f"🔒 <b>{len(fresh)} retirada(s) de conteúdo a checar</b>",
-            *(visibility_case_line(revision, cases[revision]) for revision in sample),
+            f"🔒 <b>Sumários ocultados a checar: {len(fresh)}</b>",
+            *lines,
             "Abra /visibilidade para ver a lista de pendências.",
         ])
         if send_telegram_message(notice, chat_id=int(actor), parse_mode="HTML"):
