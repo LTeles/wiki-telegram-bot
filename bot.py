@@ -38,7 +38,7 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.31"
+BOT_VERSION = "4.2.32"
 BOT_BUILD = "4.2.31-visibility-bulk-review"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
@@ -18064,6 +18064,14 @@ def build_high_risk_review_panel():
 
 
 def build_high_risk_help_wikitext():
+    oauth_url = urlparse(OAUTH_REDIRECT_URI)
+    history_base = MANUAL_REVIEW_PUBLIC_BASE or (
+        f"{oauth_url.scheme}://{oauth_url.netloc}" if oauth_url.netloc else ""
+    )
+    history_help = (
+        f"* [{history_base}/review/card-history/find Consultar um card já retirado pelo ID da edição]."
+        if history_base.startswith("https://") else ""
+    )
     return f'''<!-- telesgrambot:guia-inicio -->
 __NOINDEX__
 [[{WIKI_HIGH_RISK_TITLE}|Voltar à lista de edições de alto risco]]
@@ -18084,7 +18092,8 @@ A lista reúne edições com Revert Risk acima de {WIKI_HIGH_RISK_THRESHOLD:.0%}
 * Edição legítima registra que a mudança era adequada, como uma atualização correta apoiada por fonte.
 * Edição indevida registra que a alteração era inadequada, como uma remoção injustificada de conteúdo. Se precisar reverter, faça essa ação no artigo separadamente.
 * Reportar falso positivo avalia o alerta do detector, por exemplo quando uma correção rotineira foi sinalizada como suspeita. Use enquanto o botão estiver disponível.
-* A lixeira exclui o card também do arquivo diário, se já estiver arquivado. Confira a confirmação antes de prosseguir.
+* A lixeira solicita a retirada do card da lista e do arquivo diário. Depois, o relatório mostra a inserção e as revisões em que o card aparece. Aguarde a confirmação da retirada das versões atuais para abrir o formulário de ocultação.
+{history_help}
 
 == Avaliação em lote ==
 Selecione as avaliações nos cards, confira a seleção na barra acima da lista e clique em Enviar avaliações. Aguarde o resultado. Use Limpar seleção para descartar escolhas ainda não enviadas. Envie as avaliações antes de usar Atualizar página, que limpa o cache da Wikipédia.
@@ -19233,6 +19242,154 @@ def start_manual_review_batch(state, code):
     return token
 
 
+card_history_jobs = {}
+card_history_lock = threading.Lock()
+
+
+def high_risk_card_matcher(revid):
+    template = re.escape(WIKI_HIGH_RISK_ENTRY_TEMPLATE_TITLE).replace(r"\ ", "[ _]+")
+    return re.compile(r"^\s*\{\{[ \t]*" + template
+                      + r"[ \t]*\|\s*revid\s*=\s*" + str(int(revid))
+                      + r"\s*(?=\||\}\})", re.MULTILINE)
+
+
+def high_risk_history_batch(title, limit, continuation=None):
+    _, result = wikimedia_api_get({
+        "action": "query", "format": "json", "formatversion": 2,
+        "prop": "revisions", "titles": title, "rvdir": "older",
+        "rvprop": "ids|timestamp|content", "rvslots": "main", "rvlimit": limit,
+        **(continuation or {}),
+    }, timeout=20, require_auth_when_available=False)
+    pages = result.get("query", {}).get("pages", [])
+    if result.get("error") or len(pages) != 1 or "invalid" in pages[0]:
+        raise RuntimeError("Não foi possível ler o histórico")
+    page = pages[0]
+    if "missing" in page:
+        return [], None
+    revisions = page.get("revisions")
+    if not revisions:
+        raise RuntimeError("Histórico sem revisões acessíveis")
+    return revisions, result.get("continue")
+
+
+def high_risk_history_presence(revision, matcher):
+    text = revision.get("slots", {}).get("main", {}).get("content")
+    if not isinstance(text, str):
+        return None
+    return matcher.search(text) is not None
+
+
+def read_high_risk_card_history(title, matcher):
+    report = {"title": title, "matches": [], "unknown": [], "starts": [],
+              "complete": False, "head": None, "current": None}
+    continuation = None
+    previous = None
+    while True:
+        try:
+            revisions, continuation = high_risk_history_batch(title, 50, continuation)
+        except Exception as exc:
+            print("⚠️ Consulta do histórico de alto risco:", type(exc).__name__)
+            return report
+        for revision in revisions:
+            revision_id = revision["revid"]
+            presence = high_risk_history_presence(revision, matcher)
+            if report["head"] is None:
+                report.update(head=revision_id, current=presence)
+            if presence is False and previous is not None:
+                report["starts"].append(previous)
+            previous = None
+            if presence is None:
+                report["unknown"].append(revision_id)
+            elif presence:
+                previous = (revision_id, revision["timestamp"], revision["parentid"])
+                report["matches"].append(revision_id)
+        if not continuation:
+            if previous is not None and previous[2] == 0:
+                report["starts"].append(previous)
+            if report["head"] is None:
+                report["current"] = False
+            report["complete"] = True
+            break
+    return report
+
+
+def card_history_head_still_clean(report, matcher):
+    revisions, continuation = high_risk_history_batch(report["title"], 50)
+    for revision in revisions:
+        if high_risk_history_presence(revision, matcher) is not False:
+            return False
+        if revision["revid"] == report["head"]:
+            return True
+    return report["head"] is None and not continuation
+
+
+def run_high_risk_card_history(token, job):
+    try:
+        matcher = high_risk_card_matcher(job["revid"])
+        titles = [WIKI_HIGH_RISK_TITLE]
+        if job["day"]:
+            titles.append(WIKI_HIGH_RISK_ARCHIVE_PREFIX + job["day"])
+        # The existing publish queue writes the clean version asynchronously.
+        deadline = time.monotonic() + 25
+        while True:
+            heads = [high_risk_history_batch(title, 1)[0] for title in titles]
+            if all(not head or high_risk_history_presence(head[0], matcher) is False
+                   for head in heads) or time.monotonic() >= deadline:
+                break
+            time.sleep(3)
+        reports = [read_high_risk_card_history(title, matcher) for title in titles]
+        clean = bool(job["day"]) and all(report["current"] is False for report in reports)
+        if clean:
+            # Check again after scanning in case publication changed during the lookup.
+            clean = all(card_history_head_still_clean(report, matcher) for report in reports)
+        with card_history_lock:
+            card_history_jobs[token].update(reports=reports, clean=clean)
+    except Exception as exc:
+        print("⚠️ Histórico do card de alto risco:", type(exc).__name__)
+    finally:
+        with card_history_lock:
+            card_history_jobs[token]["running"] = False
+            card_history_jobs[token]["finished"] = time.monotonic()
+
+
+def start_high_risk_card_history(revid, return_to):
+    with high_risk_archive_lock:
+        record = high_risk_archive.get(str(int(revid))) or {}
+        day = str(record.get("archive_date") or "")
+    day = high_risk_archive_day_from_title(WIKI_HIGH_RISK_ARCHIVE_PREFIX + day)
+    token = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    with card_history_lock:
+        expired = [key for key, value in card_history_jobs.items()
+                   if value.get("finished", float("inf")) + MANUAL_REVIEW_STATE_TTL < now]
+        for key in expired:
+            del card_history_jobs[key]
+        if sum(value["running"] for value in card_history_jobs.values()) >= 2:
+            return None
+        job = {"revid": int(revid), "return_to": return_to, "day": day, "running": True}
+        card_history_jobs[token] = job
+    try:
+        threading.Thread(target=run_high_risk_card_history, args=(token, job), daemon=True).start()
+    except RuntimeError:
+        with card_history_lock:
+            del card_history_jobs[token]
+        return None
+    return token
+
+
+def high_risk_revision_delete_links(report):
+    ids = [revision for revision in report["matches"] if revision != report["head"]]
+    links = []
+    for start in range(0, len(ids), 50):
+        batch = ids[start:start + 50]
+        params = [("type", "revision"), ("title", "Especial:Eliminar_edição")]
+        params.extend((f"ids[{revision}]", "1") for revision in batch)
+        url = "https://pt.wikipedia.org/w/index.php?" + urlencode(params)
+        label = f"Conferir no RevisionDelete ({start + 1}–{start + len(batch)})"
+        links.append(f'<li><a href="{html.escape(url, quote=True)}">{label}</a></li>')
+    return "<ul>" + "".join(links) + "</ul>" if links else ""
+
+
 def remove_high_risk_wiki_card(revid):
     """Discard the public card payload and keep only its exclusion marker."""
     key = str(int(revid))
@@ -19292,7 +19449,7 @@ class ManualReviewHTTPHandler(BaseHTTPRequestHandler):
     server_version = "TelesGramBot/3.0"
 
     def log_message(self, fmt, *args):
-        if urlparse(self.path).path != "/review/progress":
+        if urlparse(self.path).path not in ("/review/progress", "/review/card-history"):
             print("🌐 Revisão manual:", safe_log_text(fmt % args))
 
     def _redirect(self, url):
@@ -19301,21 +19458,109 @@ class ManualReviewHTTPHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
-    def _html(self, status, title, message, *, refresh=False):
+    def _html(self, status, title, message, *, refresh=False, details=""):
         body = ("<!doctype html><meta charset='utf-8'><meta name='viewport' content='width=device-width'>"
                 "<meta name='referrer' content='no-referrer'>"
                 + ("<meta http-equiv='refresh' content='2'>" if refresh else "")
                 + "<title>" + html.escape(title) + "</title><body style='font-family:system-ui;padding:2rem'>"
-                "<h2>" + html.escape(title) + "</h2><p>" + html.escape(message) + "</p></body>").encode()
+                "<h2>" + html.escape(title) + "</h2><p>" + html.escape(message) + "</p>" + details + "</body>").encode()
         self.send_response(status); self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body))); self.send_header("Cache-Control", "no-store")
         self.end_headers(); self.wfile.write(body)
+
+    def _show_card_history(self, token, job):
+        escape = html.escape
+        items = []
+        for report in job.get("reports", []):
+            title = escape(report["title"])
+            count = len(report["matches"])
+            items.append(f"<h3>{title}</h3><p>Revisões com o card identificado: {count}.</p>")
+            if report["current"] is not False:
+                items.append("<p>A ausência do card na versão atual ainda não foi confirmada.</p>")
+            if not report["complete"]:
+                items.append("<p>Busca parcial. Há revisões anteriores ainda não verificadas.</p>")
+            if report["unknown"]:
+                unknown_ids = ", ".join(map(str, report["unknown"]))
+                items.append(f"<details><summary>Revisões com texto indisponível "
+                             f'({len(report["unknown"])})</summary><p>{unknown_ids}</p></details>')
+            for revision, timestamp, parent in reversed(report["starts"]):
+                diff = "https://pt.wikipedia.org/w/index.php?" + urlencode({"diff": revision, "oldid": parent or "prev"})
+                items.append(f'<p>Inserção em {escape(timestamp)} · <a href="{escape(diff)}">Diferença {revision}</a></p>')
+            if report["matches"]:
+                ids = ", ".join(map(str, report["matches"]))
+                items.append(f"<details><summary>IDs das revisões com o card</summary><p>{ids}</p></details>")
+            if job.get("clean"):
+                items.append(high_risk_revision_delete_links(report))
+        if not job["day"]:
+            items.append("<p>Data do arquivo diário indisponível no registro do bot.</p>")
+        if not job.get("clean"):
+            items.append("<p>Consulte novamente para confirmar a retirada nas versões atuais.</p>")
+        items.append('<form method="post" action="/review/card-history">'
+                     f'<input type="hidden" name="id" value="{escape(token)}">'
+                     '<button type="submit">Consultar novamente</button></form>')
+        items.append('<p><a href="/review/card-history/find">Consultar outro card retirado</a></p>')
+        items.append(f'<p><a href="{escape(job["return_to"])}">Voltar à Wikipédia</a></p>')
+        message = ("A retirada foi confirmada nas versões atuais. No formulário da Wikipédia, "
+                   "ocultar o conteúdo afeta o texto inteiro de cada revisão selecionada."
+                   if job.get("clean") else
+                   "A retirada foi solicitada. Os links de ocultação dependem da verificação das versões atuais.")
+        return self._html(200, "Histórico do card", message, details="".join(items))
+
+    def _retry_card_history(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 4096:
+                raise ValueError("Tamanho inválido")
+            form = parse_qs(self.rfile.read(length).decode("utf-8", "replace"))
+        except ValueError:
+            return self._html(400, "Pedido inválido", "Não foi possível consultar o histórico.")
+        token = (form.get("id") or [""])[0]
+        with card_history_lock:
+            job = dict(card_history_jobs.get(token) or {})
+        if not job or time.monotonic() - job.get("finished", float("inf")) >= MANUAL_REVIEW_STATE_TTL:
+            return self._html(410, "Consulta expirada", "O relatório do histórico expirou.")
+        if job["running"]:
+            return self._redirect("/review/card-history?" + urlencode({"id": token}))
+        replacement = start_high_risk_card_history(job["revid"], job["return_to"])
+        if replacement:
+            return self._redirect("/review/card-history?" + urlencode({"id": replacement}))
+        return self._redirect("/review/card-history?" + urlencode({"id": token}))
+
+    def _find_removed_card(self, revid):
+        if not re.fullmatch(r"[1-9][0-9]{0,15}", revid):
+            return self._html(400, "ID inválido", "Informe o ID da edição monitorada.")
+        state = _new_oauth_state(revid, "card_history", None)
+        return self._redirect(OAUTH_AUTHORIZE_URL + "?" + urlencode({
+            "client_id": OAUTH_CLIENT_ID,
+            "response_type": "code",
+            "redirect_uri": OAUTH_REDIRECT_URI,
+            "state": state,
+        }))
 
     def do_GET(self):
         parsed = urlparse(self.path)
         q = parse_qs(parsed.query)
         if parsed.path == "/health":
             return self._html(200, "TelesGramBot 3.01", "Servidor de revisão manual ativo.")
+        if parsed.path == "/review/card-history/find":
+            revid = (q.get("revid") or [""])[0]
+            if revid:
+                return self._find_removed_card(revid)
+            return self._html(200, "Histórico de um card retirado", "Use o ID da edição monitorada.",
+                              details='<form method="get"><label>ID da edição <input name="revid" '
+                                      'inputmode="numeric" pattern="[0-9]+" required></label> '
+                                      '<button type="submit">Consultar</button></form>')
+        if parsed.path == "/review/card-history":
+            token = (q.get("id") or [""])[0]
+            with card_history_lock:
+                job = dict(card_history_jobs.get(token) or {})
+            if not job or time.monotonic() - job.get("finished", float("inf")) >= MANUAL_REVIEW_STATE_TTL:
+                return self._html(410, "Consulta expirada", "O relatório do histórico expirou.")
+            if job["running"]:
+                return self._html(200, "Consultando histórico",
+                                  "Aguardando a atualização das páginas e verificando as revisões.",
+                                  refresh=True)
+            return self._show_card_history(token, job)
         if parsed.path == "/review/progress":
             token = (q.get("id") or [""])[0]
             with manual_review_batches_lock:
@@ -19348,12 +19593,26 @@ class ManualReviewHTTPHandler(BaseHTTPRequestHandler):
                     token = start_manual_review_batch(state, code)
                     return self._redirect("/review/progress?" + urlencode({"id": token}))
                 profile = _oauth_exchange(code)
+                if state["action"] == "card_history":
+                    _verified_oauth_reviewer(profile)
+                    with high_risk_archive_lock:
+                        record = high_risk_archive.get(str(state["revid"])) or {}
+                        removed = record.get("wiki_removed") is True
+                    if not removed:
+                        return self._html(404, "Card indisponível",
+                                          "O bot não tem um registro de retirada para esse card.")
+                    token = start_high_risk_card_history(state["revid"], state["return_to"])
+                    if not token:
+                        return self._html(503, "Consultas em andamento", "Tente novamente em instantes.")
+                    return self._redirect("/review/card-history?" + urlencode({"id": token}))
                 username = process_oauth_manual_review(state, profile)
-                result = (
-                    {"telesgram_review": "removed", "reviewed": state["revid"]}
-                    if state["action"] == "remove"
-                    else {"telesgram_review": "ok", "reviewer": username}
-                )
+                if state["action"] == "remove":
+                    token = start_high_risk_card_history(state["revid"], state["return_to"])
+                    if token:
+                        return self._redirect("/review/card-history?" + urlencode({"id": token}))
+                    return self._html(200, "Retirada solicitada", "A consulta do histórico está ocupada.",
+                                      details='<p><a href="/review/card-history/find">Consultar depois</a></p>')
+                result = {"telesgram_review": "ok", "reviewer": username}
                 target = state["return_to"] + ("&" if "?" in state["return_to"] else "?") + urlencode(result)
                 return self._redirect(target)
             except PermissionError as exc:
@@ -19385,6 +19644,8 @@ class ManualReviewHTTPHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlparse(self.path)
+        if parsed.path == "/review/card-history":
+            return self._retry_card_history()
         if parsed.path == "/review/start":
             # POST de navegação normal: evita fetch/CORS entre a ptwiki e o backend.
             origin = str(self.headers.get("Origin") or "")
