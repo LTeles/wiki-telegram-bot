@@ -1274,6 +1274,31 @@ def mark_false_positive_fixed(revision_id, actor):
     return result, "resolved"
 
 
+def telegram_assessment_html(revert_risk, cope_b, risk_text=""):
+    lines = [risk_text] if risk_text else []
+    if revert_risk is not None:
+        try:
+            percentage = round(float(revert_risk) * 100)
+            lines.append(f"📊 <b>Risco de reversão:</b> {percentage}%")
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    if isinstance(cope_b, dict) and cope_b.get("label") in ("0", "1"):
+        classification = (
+            "⚠️ Vandalismo identificado"
+            if cope_b["label"] == "1"
+            else "🆗 Vandalismo <b>não</b> identificado"
+        )
+        lines.append(f"🔎 <b>Triagem pela IA:</b> {classification}")
+        try:
+            confidence = round(float(cope_b.get("confidence")) * 100)
+            lines.append(f"<b>Confiança na triagem:</b> {confidence}%")
+        except (TypeError, ValueError, OverflowError):
+            pass
+
+    return "\n".join(lines)
+
+
 def false_positive_message(item, fixed=False):
     title = article_link_html(item.get("title") or "Sem título")
     username = user_contributions_link_html(
@@ -1285,27 +1310,10 @@ def false_positive_message(item, fixed=False):
     diff_url = item.get("diff_url") or ""
     edit_link = edit_link_html(diff_url)
 
-    risk_line = ""
-    if item.get("revert_risk") is not None:
-        try:
-            risk_line = (
-                f"\n🤖 Risco de reversão: "
-                f"{round(float(item['revert_risk']) * 100)}%\n"
-            )
-        except Exception:
-            pass
-    cope_b = item.get("cope_b")
-    if isinstance(cope_b, dict) and cope_b.get("label") in ("0", "1"):
-        cope_label = ("🚨 positivo (vandalismo)" if cope_b.get("label") == "1"
-                      else "🟢 negativo (não identificado como vandalismo)")
-        try:
-            cope_confidence = round(float(cope_b.get("confidence")) * 100)
-            risk_line += (
-                f"\n🧪 CoPE-B: {cope_label} "
-                f"(confiança {cope_confidence}%)\n"
-            )
-        except (TypeError, ValueError):
-            pass
+    assessment = telegram_assessment_html(
+        item.get("revert_risk"), item.get("cope_b")
+    )
+    risk_line = f"\n{assessment}\n" if assessment else ""
 
     if fixed:
         actor = html.escape(
@@ -7313,25 +7321,8 @@ def message_with_status(record, status, reverter=None, deleter=None, patroller=N
     risk = record.get("revert_risk")
     diff_url = record.get("diff_url") or ""
 
-    risk_line = ""
-    if risk is not None:
-        try:
-            risk_line = f"\n🤖 Risco de reversão: {round(float(risk) * 100)}%\n"
-        except Exception:
-            pass
-
-    cope_b = record.get("cope_b")
-    if isinstance(cope_b, dict) and cope_b.get("label") in ("0", "1"):
-        cope_label = ("🚨 positivo (vandalismo)" if cope_b.get("label") == "1"
-                      else "🟢 negativo (não identificado como vandalismo)")
-        try:
-            cope_confidence = round(float(cope_b.get("confidence")) * 100)
-            risk_line += (
-                f"🧪 CoPE-B: {cope_label} "
-                f"(confiança {cope_confidence}%)\n"
-            )
-        except (TypeError, ValueError):
-            pass
+    assessment = telegram_assessment_html(risk, record.get("cope_b"))
+    risk_line = f"\n{assessment}\n" if assessment else ""
 
     edit_link = edit_link_html(diff_url)
 
@@ -8527,7 +8518,7 @@ def pending_item_html(item, number=None, score_map=None):
 
     details = []
     if risk is not None:
-        details.append(f"🤖 Risco de reversão: {risk:.0%}")
+        details.append(f"📊 <b>Risco de reversão:</b> {risk:.0%}")
     if score is not None and (risk is None or abs(score - risk) >= 0.005):
         details.append(f"🎯 Score: {score:.0%}")
     details.append(f"⏳ {age}")
@@ -12400,23 +12391,9 @@ def format_message(change, result, cope_b=None):
         )
         if positive_lines:
             risk_line += "\n" + "\n".join(positive_lines)
+        risk_line = telegram_assessment_html(None, cope_b, risk_text=risk_line)
     else:
-        revert_score = round(
-            result["revert_risk"] * 100
-        )
-        risk_line = f"🤖 Risco de reversão: {revert_score}%"
-
-    if isinstance(cope_b, dict) and cope_b.get("label") in ("0", "1"):
-        cope_label = ("🚨 positivo (vandalismo)" if cope_b.get("label") == "1"
-                      else "🟢 negativo (não identificado como vandalismo)")
-        try:
-            cope_confidence = round(float(cope_b.get("confidence")) * 100)
-            risk_line += (
-                f"\n🧪 CoPE-B: {cope_label} "
-                f"(confiança {cope_confidence}%)"
-            )
-        except (TypeError, ValueError):
-            pass
+        risk_line = telegram_assessment_html(result["revert_risk"], cope_b)
 
     return (
         f"{heading}\n\n"
