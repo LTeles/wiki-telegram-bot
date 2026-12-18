@@ -39,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.34"
-BOT_BUILD = "4.2.34-direct-revisiondelete-links"
+BOT_VERSION = "4.2.35"
+BOT_BUILD = "4.2.35-high-risk-empty-list-guard"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -1236,6 +1236,7 @@ def register_false_positive(record, actor, reporter_user_id=None, reporter_usern
         "diff_url": record.get("diff_url"),
         "revert_risk": record.get("revert_risk"),
         "cope_b": record.get("cope_b"),
+        "prior_history": record.get("prior_history"),
         "final_score": record.get("final_score"),
         "telegram_message_id": record.get("message_id"),
         "alert_kind": record.get("alert_kind"),
@@ -1274,7 +1275,7 @@ def mark_false_positive_fixed(revision_id, actor):
     return result, "resolved"
 
 
-def telegram_assessment_html(revert_risk, cope_b, risk_text=""):
+def telegram_assessment_html(revert_risk, cope_b, risk_text="", prior_history=None):
     lines = [risk_text] if risk_text else []
     if revert_risk is not None:
         try:
@@ -1296,6 +1297,8 @@ def telegram_assessment_html(revert_risk, cope_b, risk_text=""):
         except (TypeError, ValueError, OverflowError):
             pass
 
+    if prior_history in ("Sim", "Não", "Indisponível"):
+        lines.append(f"📋 <b>Bloqueio ou aviso prévio?</b> {prior_history}")
     return "\n".join(lines)
 
 
@@ -1311,7 +1314,8 @@ def false_positive_message(item, fixed=False):
     edit_link = edit_link_html(diff_url)
 
     assessment = telegram_assessment_html(
-        item.get("revert_risk"), item.get("cope_b")
+        item.get("revert_risk"), item.get("cope_b"),
+        prior_history=item.get("prior_history"),
     )
     risk_line = f"\n{assessment}\n" if assessment else ""
 
@@ -1999,6 +2003,13 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
             state["last_attempt"] = reserved_at
         atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
         context = wiki_page_write_context(title)
+        if title == WIKI_HIGH_RISK_TITLE and context["exists"] and not high_risk_wiki_card_headers(wikitext):
+            current = _revision_content_for_diff(context["revid"], missing=None)
+            if current is None or not high_risk_empty_list_is_confirmed(current, now):
+                state["high_risk_empty_retry_at"] = time.time() + 120
+                atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
+                print("⚠️ Lista de alto risco preservada: o estado dos cards publicados precisa ser confirmado.")
+                return False
         if title == WIKI_HIGH_RISK_PANEL_STATUS_TITLE and context.get("timestamp"):
             last_revision = datetime.fromisoformat(context["timestamp"].replace("Z", "+00:00")).timestamp()
             if now - last_revision < WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL:
@@ -2119,6 +2130,8 @@ def process_wiki_write_queue_once():
                 state, item.get("write_class", "general")
             ) >= wiki_write_interval_seconds(item.get("write_class", "general"))
             and global_interval_elapsed
+            and (item.get("title") != WIKI_HIGH_RISK_TITLE
+                 or now >= state.get("high_risk_empty_retry_at", 0))
             and (item.get("title") != WIKI_HIGH_RISK_SUMMARY_TITLE or "published_main_counts" in state)
             and (item.get("title") != WIKI_HIGH_RISK_PANEL_STATUS_TITLE
                  or now - state.get("review_status_last_edit_at", 0) >= WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL)
@@ -2193,6 +2206,7 @@ def process_wiki_write_queue_once():
             ).hexdigest()
             if item["title"] == WIKI_HIGH_RISK_TITLE:
                 state["published_main_counts"] = item["main_counts"]
+                state.pop("high_risk_empty_retry_at", None)
             remember_high_risk_archive_existence(state, item["title"], exists=True)
             atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             # Never remove a newer, coalesced update of the same page.
@@ -2823,6 +2837,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.35": "A lista principal preserva os cards pendentes quando uma publicação vazia não pode ser confirmada.",
     "4.2.34": (
         "Em Ocultações pendentes, os casos prontos têm links diretos para Especial:Eliminar edição, "
         "com as revisões da lista principal e do arquivo diário já selecionadas em links separados."
@@ -2974,6 +2989,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.35": ("WIKI-UI", "FIX"),
     "4.2.34": ("WIKI-UI", "TG"),
     "4.2.33": ("WIKI-UI", "TG"),
     "4.2.31": ("TG",),
@@ -6539,6 +6555,7 @@ def register_posted_edit(item, telegram_message):
         "diff_url": item.get("diff_url"),
         "revert_risk": stats_payload.get("revert_risk"),
         "cope_b": stats_payload.get("cope_b"),
+        "prior_history": stats_payload.get("prior_history"),
         "is_new_page": bool(stats_payload.get("is_new_page")),
         "new_page_legitimacy": stats_payload.get("new_page_legitimacy"),
         "raw_score": stats_payload.get("raw_score"),
@@ -7321,7 +7338,9 @@ def message_with_status(record, status, reverter=None, deleter=None, patroller=N
     risk = record.get("revert_risk")
     diff_url = record.get("diff_url") or ""
 
-    assessment = telegram_assessment_html(risk, record.get("cope_b"))
+    assessment = telegram_assessment_html(
+        risk, record.get("cope_b"), prior_history=record.get("prior_history")
+    )
     risk_line = f"\n{assessment}\n" if assessment else ""
 
     edit_link = edit_link_html(diff_url)
@@ -7393,6 +7412,7 @@ def message_with_status(record, status, reverter=None, deleter=None, patroller=N
             "diff_url": record.get("diff_url"),
             "revert_risk": record.get("revert_risk"),
             "cope_b": record.get("cope_b"),
+            "prior_history": record.get("prior_history"),
             "marked_by": record.get("false_positive_by"),
         }
         return false_positive_message(false_item, fixed=False)
@@ -12349,7 +12369,125 @@ def format_watched_message(change):
     )
 
 
-def format_message(change, result, cope_b=None):
+# Avisos substituídos da ptwiki e do Huggle deixam identificadores no wikitexto.
+_WARNING_TEMPLATE = (
+    r"(?:aviso[- _]vandalismo[123]?|vandalismo|huggle/warn-[1234](?:im)?"
+    r"|aviso[- _]cite[ _]+fonte[123]?)"
+)
+_WARNING_MARKER = re.compile(
+    r"<!--\s*(?:Substitu[ií]d[oa]\s+d[ae]\s+)?(?:Predefinição|Template)\s*:\s*"
+    + _WARNING_TEMPLATE + r"\s*(?:\|\s*[123]\s*)?-->",
+    re.IGNORECASE,
+)
+_WARNING_TRANSCLUSION = re.compile(
+    r"\{\{\s*(?:(?:safesubst|subst)\s*:\s*)?(?:(?:Predefinição|Template)\s*:\s*)?"
+    + _WARNING_TEMPLATE + r"\s*(?=\||\}\})",
+    re.IGNORECASE,
+)
+_WARNING_PHRASES = (
+    "não parece ser construtiva (com algumas características de vandalismo) e teve de ser revertida",
+    "as suas edições parecem ter constituído vandalismo e foram revertidas",
+    "último aviso. se voltar a vandalizar a wikipédia",
+    "por favor, pare de vandalizar páginas da wikipédia",
+    "vandalizar qualquer página da wikipédia prejudica o trabalho de outros usuários",
+    "insistir nisso poderá ser considerado vandalismo e levar a um bloqueio",
+)
+_WARNING_SUMMARY = re.compile(
+    r"^(?:(?:primeir[oa]|segund[oa]|terceir[oa]|[uú]ltimo|\d+[º°o]?)\s+)?"
+    r"aviso\s+(?:sobre\s+|de\s+|por\s+)(?:vandalismo|falta de fontes?)\b",
+    re.IGNORECASE,
+)
+
+
+def contains_previous_warning(wikitext):
+    wikitext = re.sub(r"<nowiki\b[^>]*>.*?</nowiki\s*>", "", wikitext, flags=re.I | re.S)
+    if _WARNING_MARKER.search(wikitext):
+        return True
+    wikitext = re.sub(r"<!--.*?-->", "", wikitext, flags=re.S)
+    if _WARNING_TRANSCLUSION.search(wikitext):
+        return True
+    plain = re.sub(r"\[\[[^\[\]|]+\|([^\[\]]+)\]\]", r"\1", wikitext)
+    plain = " ".join(html.unescape(plain).replace("'''", "").casefold().split())
+    return any(phrase in plain for phrase in _WARNING_PHRASES)
+
+
+def public_alert_history_query(params):
+    try:
+        _, data = wikimedia_api_get(
+            {"action": "query", "format": "json", "formatversion": 2, **params},
+            timeout=5,
+            require_auth_when_available=False,
+        )
+    except (requests.exceptions.RequestException, ValueError) as exc:
+        print("⚠️ Consulta ao histórico do alerta indisponível:", safe_exception(exc))
+        return {}
+    if not isinstance(data, dict) or "error" in data or not isinstance(data.get("query"), dict):
+        return {}
+    return data
+
+
+def previous_warning(username, cutoff):
+    data = public_alert_history_query({
+        "titles": f"User talk:{username}",
+        "prop": "revisions",
+        "rvprop": "content|comment|tags",
+        "rvslots": "main",
+        "rvstart": cutoff,
+        "rvdir": "older",
+        "rvlimit": 1,
+    })
+    pages = data.get("query", {}).get("pages") or []
+    if len(pages) != 1 or pages[0].get("invalid"):
+        return None
+    revisions = pages[0].get("revisions", [])
+    if not revisions:
+        return False
+    revision = revisions[0]
+    content = revision.get("slots", {}).get("main", {}).get("content")
+    if not isinstance(content, str):
+        return None
+    if re.match(r"\s*#\s*(?:redirect|redirecionamento)\b", content, re.I):
+        return None
+    if contains_previous_warning(content):
+        return True
+    # Ronda e Reversão e Avisos também são usados em ações sem aviso.
+    tags = revision.get("tags") or []
+    summary = (revision.get("comment") or "").strip()
+    return bool({"Ronda", "diff-tools"}.intersection(tags) and _WARNING_SUMMARY.match(summary))
+
+
+def previous_alert_history(username, revision_timestamp):
+    if not username or not revision_timestamp:
+        return "Indisponível"
+    # A API tem precisão de segundos e inclui o instante de corte.
+    try:
+        cutoff = datetime.fromtimestamp(
+            math.ceil(revision_timestamp) - 1, timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError):
+        return "Indisponível"
+    block_result = public_alert_history_query({
+        "list": "logevents",
+        "leaction": "block/block",
+        "letitle": f"User:{username}",
+        "lestart": cutoff,
+        "ledir": "older",
+        "leprop": "type",
+        "lelimit": 1,
+    })
+    events = block_result.get("query", {}).get("logevents")
+    if isinstance(events, list) and any(event.get("action") == "block" for event in events):
+        return "Sim"
+
+    warning = previous_warning(username, cutoff)
+    if warning is True:
+        return "Sim"
+    if warning is False and events == [] and "continue" not in block_result:
+        return "Não"
+    return "Indisponível"
+
+
+def format_message(change, result, cope_b=None, prior_history=None):
     final_score = round(
         result["score"] * 100
     )
@@ -12391,9 +12529,13 @@ def format_message(change, result, cope_b=None):
         )
         if positive_lines:
             risk_line += "\n" + "\n".join(positive_lines)
-        risk_line = telegram_assessment_html(None, cope_b, risk_text=risk_line)
+        risk_line = telegram_assessment_html(
+            None, cope_b, risk_text=risk_line, prior_history=prior_history
+        )
     else:
-        risk_line = telegram_assessment_html(result["revert_risk"], cope_b)
+        risk_line = telegram_assessment_html(
+            result["revert_risk"], cope_b, prior_history=prior_history
+        )
 
     return (
         f"{heading}\n\n"
@@ -13064,10 +13206,14 @@ def analysis_worker():
                             high_score_case.get("remaining", ABUSE_FILTER_TEST_EDIT_LIMIT),
                         )
 
+                prior_history = previous_alert_history(
+                    username, _event_revision_timestamp(change, fallback_to_now=False)
+                )
                 message = format_message(
                     change,
                     result,
                     cope_b=cope_b,
+                    prior_history=prior_history,
                 )
 
                 telegram_queue.put(
@@ -13084,6 +13230,7 @@ def analysis_worker():
                                 "revert_risk"
                             ],
                             "cope_b": cope_b,
+                            "prior_history": prior_history,
                             "is_new_page": is_new_page,
                             "new_page_legitimacy": result.get("new_page_legitimacy"),
                             "raw_score": result.get("raw_score"),
@@ -16901,13 +17048,13 @@ def _save_high_risk_candidate_state(state):
     atomic_write_json(HIGH_RISK_CANDIDATES_FILE, state)
 
 
-def _event_revision_timestamp(change):
+def _event_revision_timestamp(change, *, fallback_to_now=True):
     raw = change.get("timestamp")
     try:
         value = float(raw)
         if value > 10_000_000_000:
             value /= 1000.0
-        if value > 0:
+        if math.isfinite(value) and value > 0:
             return value
     except (TypeError, ValueError, OverflowError):
         pass
@@ -16917,7 +17064,7 @@ def _event_revision_timestamp(change):
             return datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError, OverflowError):
         pass
-    return time.time()
+    return time.time() if fallback_to_now else None
 
 
 def enqueue_high_risk_candidate(change, result, diff, cope_b=None):
@@ -17919,7 +18066,7 @@ def sync_high_risk_archive():
                 "deleted_at", "resolved_at", "resolved_by", "false_positive_at",
                 "false_positive_by", "manual_reviewer", "manual_reviewed_at",
                 "manual_decision_revid", "manual_seen_revid", "manual_previous_status",
-                "account_block_state",
+                "account_block_state", "prior_history",
             ):
                 if key in record:
                     if key == "status" and (
@@ -17998,12 +18145,44 @@ def queue_high_risk_daily_archive_update(day, summary=None, priority=True):
     )
 
 
+HIGH_RISK_MAIN_WINDOW_SECONDS = 24 * 60 * 60
+
+
+def high_risk_wiki_card_headers(wikitext):
+    template = re.escape(WIKI_HIGH_RISK_ENTRY_TEMPLATE_TITLE).replace(r"\ ", "[ _]+")
+    return list(re.finditer(
+        r"^[ \t]*\{\{[ \t]*" + template
+        + r"[ \t]*\|[ \t]*revid[ \t]*=[ \t]*(\d+)(?=\s*(?:\||\}\}))([^\r\n]*)",
+        wikitext,
+        flags=re.MULTILINE,
+    ))
+
+
+def high_risk_empty_list_is_confirmed(current, now):
+    """An empty write requires evidence for each recent published pending card."""
+    cutoff = now - HIGH_RISK_MAIN_WINDOW_SECONDS
+    with high_risk_archive_lock:
+        for card in high_risk_wiki_card_headers(current):
+            fields = re.match(r"\|status=([^|]*)\|reviewer=[^|]*\|timestamp=([^|]*)", card[2])
+            if fields:
+                status, timestamp = fields.groups()
+                revision_time = parse_mw_timestamp(timestamp)
+                if status not in ("pending", "verification_inconclusive") or (
+                    revision_time is not None and revision_time < cutoff
+                ):
+                    continue
+            record = high_risk_archive.get(card[1])
+            if not record or not (record.get("wiki_removed") or high_risk_action(record)[0]):
+                return False
+    return True
+
+
 def current_high_risk_main_page_records(now=None):
     """Records meeting the same pending and 24-hour rules used by the main page."""
     records = ptwiki_publishable_high_risk_records()
     if now is None:
         now = time.time()
-    cutoff = float(now) - (24 * 60 * 60)
+    cutoff = float(now) - HIGH_RISK_MAIN_WINDOW_SECONDS
 
     def main_page_record_is_recent(record):
         raw = record.get("revision_timestamp")
