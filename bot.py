@@ -39,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.35"
-BOT_BUILD = "4.2.35-high-risk-empty-list-guard"
+BOT_VERSION = "4.2.36"
+BOT_BUILD = "4.2.36-preserve-reviewed-cards"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2003,12 +2003,16 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
             state["last_attempt"] = reserved_at
         atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
         context = wiki_page_write_context(title)
-        if title == WIKI_HIGH_RISK_TITLE and context["exists"] and not high_risk_wiki_card_headers(wikitext):
-            current = _revision_content_for_diff(context["revid"], missing=None)
-            if current is None or not high_risk_empty_list_is_confirmed(current, now):
-                state["high_risk_empty_retry_at"] = time.time() + 120
+        day = high_risk_archive_day_from_title(title)
+        current_cards_text = None
+        if context["exists"] and (title == WIKI_HIGH_RISK_TITLE or day):
+            current_cards_text = _revision_content_for_diff(context["revid"], missing=None)
+            if current_cards_text is None or not high_risk_card_replacement_is_safe(
+                current_cards_text, wikitext, now, day=day,
+            ):
+                state.setdefault("high_risk_write_retry_at", {})[title] = time.time() + 120
                 atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
-                print("⚠️ Lista de alto risco preservada: o estado dos cards publicados precisa ser confirmado.")
+                print("⚠️ Publicação adiada: a atualização retiraria cards sem justificativa confirmada:", title)
                 return False
         if title == WIKI_HIGH_RISK_PANEL_STATUS_TITLE and context.get("timestamp"):
             last_revision = datetime.fromisoformat(context["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -2055,10 +2059,9 @@ def wiki_edit_page(title, wikitext, summary, write_class="general"):
                 payload["basetimestamp"] = context["timestamp"]
         payload["createonly" if create else "nocreate"] = 1
         visibility_history = {}
-        day = high_risk_archive_day_from_title(title)
         if exists and day:
             try:
-                visibility_history = visibility_archive_removals(day, context["revid"], wikitext)
+                visibility_history = visibility_archive_removals(day, current_cards_text, wikitext)
             except Exception as exc:
                 # A ausência do link histórico não deve impedir a limpeza.
                 print("⚠️ Histórico de visibilidade indisponível:", type(exc).__name__)
@@ -2130,8 +2133,7 @@ def process_wiki_write_queue_once():
                 state, item.get("write_class", "general")
             ) >= wiki_write_interval_seconds(item.get("write_class", "general"))
             and global_interval_elapsed
-            and (item.get("title") != WIKI_HIGH_RISK_TITLE
-                 or now >= state.get("high_risk_empty_retry_at", 0))
+            and now >= state.get("high_risk_write_retry_at", {}).get(item.get("title"), 0)
             and (item.get("title") != WIKI_HIGH_RISK_SUMMARY_TITLE or "published_main_counts" in state)
             and (item.get("title") != WIKI_HIGH_RISK_PANEL_STATUS_TITLE
                  or now - state.get("review_status_last_edit_at", 0) >= WIKI_HIGH_RISK_PANEL_STATUS_INTERVAL)
@@ -2206,7 +2208,7 @@ def process_wiki_write_queue_once():
             ).hexdigest()
             if item["title"] == WIKI_HIGH_RISK_TITLE:
                 state["published_main_counts"] = item["main_counts"]
-                state.pop("high_risk_empty_retry_at", None)
+            state.get("high_risk_write_retry_at", {}).pop(item["title"], None)
             remember_high_risk_archive_existence(state, item["title"], exists=True)
             atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             # Never remove a newer, coalesced update of the same page.
@@ -2837,6 +2839,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.36": "Mantém os cards vistos na lista principal durante a janela de 24 horas e protege os arquivos diários contra retiradas sem registro.",
     "4.2.35": "A lista principal preserva os cards pendentes quando uma publicação vazia não pode ser confirmada.",
     "4.2.34": (
         "Em Ocultações pendentes, os casos prontos têm links diretos para Especial:Eliminar edição, "
@@ -2989,6 +2992,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.36": ("WIKI-UI", "FIX"),
     "4.2.35": ("WIKI-UI", "FIX"),
     "4.2.34": ("WIKI-UI", "TG"),
     "4.2.33": ("WIKI-UI", "TG"),
@@ -16689,7 +16693,7 @@ def refresh_pending_high_risk_block_states():
     return changed
 
 
-def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True):
+def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True, *, label_seen=False):
     revision_id = int(record["revision_id"])
     username = str(record.get("username") or "Desconhecido")
     title = str(record.get("title") or "Sem título")
@@ -16762,6 +16766,8 @@ def build_high_risk_edit_line(record, pattern_model=None, include_pattern=True):
         status_text = (
             f"{action} por {high_risk_account_link(actor)}" if actor else action
         )
+        if label_seen:
+            status_text = "Visto · " + status_text
     elif false_positive_available:
         status_text = "Pendente de revisão"
     else:
@@ -16969,7 +16975,9 @@ def build_high_risk_page(records, heading, introduction, include_dynamic_learnin
         lines.append("")
     if eligible:
         lines.extend(
-            build_high_risk_edit_line(record, pattern_model, include_pattern=include_dynamic_learning)
+            build_high_risk_edit_line(
+                record, pattern_model, include_pattern=include_dynamic_learning, label_seen=review_panel,
+            )
             for record in eligible
         )
     else:
@@ -17650,7 +17658,7 @@ VISIBILITY_REVIEW_FILE = data_path("ptwiki_card_visibility_review.json")
 visibility_review_lock = threading.Lock()
 
 
-def visibility_archive_removals(day, base_revid, new_text):
+def visibility_archive_removals(day, previous, new_text):
     fields = {"wiki_hide_summary": "edit_summary", "wiki_hide_preview": "preview"}
     with high_risk_archive_lock:
         flagged = {
@@ -17675,7 +17683,6 @@ def visibility_archive_removals(day, base_revid, new_text):
                 }
         return cards
 
-    previous = _revision_content_for_diff(base_revid, missing=None)
     if previous is None:
         return {}
     after = card_fields(new_text)
@@ -18118,7 +18125,7 @@ def ptwiki_publishable_high_risk_records():
     with high_risk_archive_lock:
         return [
             dict(record) for record in high_risk_archive.values()
-            if record.get("ptwiki_delay_verified") is True
+            if record.get("ptwiki_delay_verified") is True and not record.get("wiki_removed")
         ]
 
 
@@ -18158,27 +18165,36 @@ def high_risk_wiki_card_headers(wikitext):
     ))
 
 
-def high_risk_empty_list_is_confirmed(current, now):
-    """An empty write requires evidence for each recent published pending card."""
+def high_risk_card_replacement_is_safe(current, replacement, now, *, day=None):
+    """Preserve published cards unless their removal is known to be intentional."""
     cutoff = now - HIGH_RISK_MAIN_WINDOW_SECONDS
+    remaining_ids = {card[1] for card in high_risk_wiki_card_headers(replacement)}
     with high_risk_archive_lock:
         for card in high_risk_wiki_card_headers(current):
-            fields = re.match(r"\|status=([^|]*)\|reviewer=[^|]*\|timestamp=([^|]*)", card[2])
-            if fields:
-                status, timestamp = fields.groups()
-                revision_time = parse_mw_timestamp(timestamp)
-                if status not in ("pending", "verification_inconclusive") or (
-                    revision_time is not None and revision_time < cutoff
-                ):
-                    continue
             record = high_risk_archive.get(card[1])
-            if not record or not (record.get("wiki_removed") or high_risk_action(record)[0]):
-                return False
+            if record and record.get("wiki_removed"):
+                if card[1] in remaining_ids:
+                    return False
+                continue
+            if card[1] in remaining_ids:
+                continue
+            if day:
+                destination = (record or {}).get("archive_date")
+                if ((record or {}).get("ptwiki_delay_verified") is True
+                        and destination and destination != day
+                        and high_risk_record_date(record) == destination):
+                    continue
+            else:
+                field = re.search(r"\|timestamp=([^|]*)", card[2])
+                revision_time = parse_mw_timestamp(field[1]) if field else None
+                if revision_time is not None and revision_time < cutoff:
+                    continue
+            return False
     return True
 
 
 def current_high_risk_main_page_records(now=None):
-    """Records meeting the same pending and 24-hour rules used by the main page."""
+    """Keep pending and reviewed records on the main page for 24 hours."""
     records = ptwiki_publishable_high_risk_records()
     if now is None:
         now = time.time()
@@ -18197,10 +18213,7 @@ def current_high_risk_main_page_records(now=None):
             ts = float(record.get("posted_at") or 0)
         return ts >= cutoff
 
-    return [
-        record for record in records
-        if high_risk_action(record)[0] is None and main_page_record_is_recent(record)
-    ]
+    return [record for record in records if main_page_record_is_recent(record)]
 
 
 def build_review_panel_status():
@@ -18822,7 +18835,6 @@ def queue_high_risk_manual_refreshes(revision_ids):
     if not records:
         return False
     archived = ptwiki_publishable_high_risk_records()
-    # A lista principal pode deixar de conter o item depois da resolução.
     queue_high_risk_wiki_edit(
         WIKI_HIGH_RISK_TITLE,
         build_high_risk_wikitext(),
