@@ -39,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.36"
-BOT_BUILD = "4.2.36-preserve-reviewed-cards"
+BOT_VERSION = "4.2.37"
+BOT_BUILD = "4.2.37-retry-manual-archive-publication"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -2839,6 +2839,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.37": "A sincronização recupera avaliações manuais recentes em arquivos diários antigos.",
     "4.2.36": "Mantém os cards vistos na lista principal durante a janela de 24 horas e protege os arquivos diários contra retiradas sem registro.",
     "4.2.35": "A lista principal preserva os cards pendentes quando uma publicação vazia não pode ser confirmada.",
     "4.2.34": (
@@ -2992,6 +2993,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.37": ("WIKI-UI", "FIX"),
     "4.2.36": ("WIKI-UI", "FIX"),
     "4.2.35": ("WIKI-UI", "FIX"),
     "4.2.34": ("WIKI-UI", "TG"),
@@ -18724,6 +18726,8 @@ def apply_high_risk_manual_decision(decision, *, refresh=True, skip_unchanged=Fa
                 record.pop("manual_previous_status", None)
         if skip_unchanged and not changed_status:
             return False
+        if changed_status:
+            record["manual_publication_at"] = reviewed_at
         record["manual_decision_revid"] = decision_revid
         record["manual_seen_revid"] = decision_revid
     save_high_risk_archive()
@@ -18895,8 +18899,23 @@ def reconcile_high_risk_manual_reviews():
 HIGH_RISK_HOURLY_RECONCILE_SECONDS = 3600
 
 
+def high_risk_daily_reconcile_days(records, now):
+    """Include old archives that received a recent manual decision."""
+    days = set(high_risk_archive_days(records)[-7:])
+    cutoff = now - WIKI_HIGH_RISK_DECISION_RETENTION_SECONDS
+    for record in records:
+        reviewed_at = parse_mw_timestamp(
+            record.get("manual_publication_at") or record.get("manual_reviewed_at")
+        )
+        day = record.get("archive_date")
+        if reviewed_at is not None and reviewed_at >= cutoff and day:
+            if high_risk_archive_day_from_title(WIKI_HIGH_RISK_ARCHIVE_PREFIX + str(day)):
+                days.add(str(day))
+    return sorted(days)
+
+
 def reconcile_recent_high_risk_daily_pages():
-    """Hourly repair of the main page and seven newest daily archives.
+    """Hourly repair of the main page and archives with recent activity.
 
     Compare the actual wiki content, not only the local published-hash cache.
     This detects missed edits and out-of-band changes without generating no-op edits.
@@ -18906,7 +18925,7 @@ def reconcile_recent_high_risk_daily_pages():
     sync_high_risk_archive()
     normalize_high_risk_archive_dates()
     records = ptwiki_publishable_high_risk_records()
-    days = high_risk_archive_days(records)[-7:]
+    days = high_risk_daily_reconcile_days(records, time.time())
     main_records = current_high_risk_main_page_records()
     targets = [(
         WIKI_HIGH_RISK_TITLE,
