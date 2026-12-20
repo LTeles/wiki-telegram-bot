@@ -39,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.37"
-BOT_BUILD = "4.2.37-retry-manual-archive-publication"
+BOT_VERSION = "4.2.39"
+BOT_BUILD = "4.2.39-telegram-wiki-report-list"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -1469,10 +1469,11 @@ def false_positive_list_message(page=0):
         marked_by = html.escape(
             str(item.get("marked_by") or "administrador")
         )
-        link = telegram_post_url(item.get("telegram_message_id"))
+        post_url = telegram_post_url(item.get("telegram_message_id"))
+        link = post_url or f"https://pt.wikipedia.org/w/index.php?diff={revision_id}"
+        label = "Ver aviso" if post_url else "Ver diff"
         link_line = (
-            f'\n🔗 <a href="{html.escape(link, quote=True)}">Ver aviso</a>'
-            if link else ""
+            f'\n🔗 <a href="{html.escape(link, quote=True)}">{label}</a>'
         )
 
         blocks.append(
@@ -2839,6 +2840,8 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.39": "A lista de falsos positivos no Telegram usa o link do diff quando o caso não tem uma mensagem original.",
+    "4.2.38": "Permite reportar falsos positivos em cartões da Wikipédia mesmo quando não há publicação no Telegram.",
     "4.2.37": "A sincronização recupera avaliações manuais recentes em arquivos diários antigos.",
     "4.2.36": "Mantém os cards vistos na lista principal durante a janela de 24 horas e protege os arquivos diários contra retiradas sem registro.",
     "4.2.35": "A lista principal preserva os cards pendentes quando uma publicação vazia não pode ser confirmada.",
@@ -2993,6 +2996,8 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.39": ("TG", "FIX"),
+    "4.2.38": ("WIKI-UI", "FIX"),
     "4.2.37": ("WIKI-UI", "FIX"),
     "4.2.36": ("WIKI-UI", "FIX"),
     "4.2.35": ("WIKI-UI", "FIX"),
@@ -8439,6 +8444,8 @@ def save_pending_summary_state():
 
 
 def telegram_post_url(message_id):
+    if not message_id:
+        return None
     channel = str(TELEGRAM_CHANNEL or "").strip()
     if channel.startswith("@"):
         username = channel[1:]
@@ -13692,10 +13699,11 @@ def process_telegram_command(message, from_channel=False):
                 )
             )
 
-        reporter = str(
-            item.get("marked_by")
-            or "administrador não identificado"
-        )
+        original_post_note = ""
+        if updated:
+            original_post_note = "\n✏️ O aviso original também foi atualizado."
+        elif message_id:
+            original_post_note = "\nℹ️ Não foi possível atualizar o aviso original."
 
         send_telegram_message(
             (
@@ -13705,11 +13713,7 @@ def process_telegram_command(message, from_channel=False):
                 f"🛠 Revisão concluída por: {html.escape(str(actor))}\n\n"
                 "Obrigado pelo reporte. Este caso foi incorporado ao ciclo "
                 "de melhoria do detector e saiu da fila de ajustes pendentes."
-                + (
-                    "\n✏️ O aviso original também foi atualizado."
-                    if updated
-                    else "\nℹ️ Não foi possível atualizar o aviso original, mas a fila foi corrigida."
-                )
+                + original_post_note
             ),
             chat_id=chat_id,
             parse_mode="HTML"
@@ -17003,19 +17007,20 @@ def save_high_risk_archive():
         atomic_write_json(HIGH_RISK_ARCHIVE_FILE, high_risk_archive)
 
 
-def get_high_risk_false_positive_record(revision_id, now=None):
+def get_high_risk_false_positive_record(revision_id, now=None, *, allow_wiki_only=False):
     """Obtém ou reidrata o post enquanto a janela de sete dias estiver aberta.
 
     Retorna ``(record, state)``; state pode ser ``available``, ``expired`` ou
     ``not_found``. O arquivo de alto risco é a fonte de recuperação para cards
-    que já tinham ultrapassado a antiga retenção de 48 horas.
+    que já tinham ultrapassado a antiga retenção de 48 horas. A revisão
+    pela Wiki também pode usar um card sem publicação no Telegram.
     """
     key = str(int(revision_id))
     with high_risk_archive_lock:
         archived = high_risk_archive.get(key)
         archived = dict(archived) if isinstance(archived, dict) else None
 
-    if not archived or archived.get("ptwiki_delay_verified") is not True:
+    if not archived or archived.get("ptwiki_delay_verified") is not True or archived.get("wiki_removed"):
         return None, "not_found"
     if not high_risk_false_positive_is_available(archived, now=now):
         return None, "expired"
@@ -17024,6 +17029,9 @@ def get_high_risk_false_positive_record(revision_id, now=None):
         live = posted_edits.get(key)
         if isinstance(live, dict):
             return dict(live), "available"
+
+        if allow_wiki_only and (not archived.get("message_id") or not archived.get("base_message")):
+            return archived, "available"
 
         try:
             recovered = {
@@ -17358,7 +17366,7 @@ def _archive_approved_candidate(candidate):
     record["archive_date"] = high_risk_record_date(record)
     with high_risk_archive_lock:
         previous = high_risk_archive.get(revision_id) or {}
-        if previous.get("wiki_removed"):
+        if previous.get("wiki_removed") or previous.get("false_positive_at"):
             return
         for field in ("wiki_hide_summary", "wiki_hide_preview", "wiki_visibility_oldids"):
             if previous.get(field):
@@ -17405,7 +17413,7 @@ def _archive_deferred_candidate(candidate, result, now=None):
 
     with high_risk_archive_lock:
         existing = high_risk_archive.get(revision_id)
-        if (existing or {}).get("wiki_removed"):
+        if existing and (existing.get("wiki_removed") or existing.get("false_positive_at")):
             return
         old = dict(existing) if isinstance(existing, dict) else {}
         record = dict(old or candidate)
@@ -17590,7 +17598,11 @@ def revalidate_approved_high_risk_candidates(now=None):
             _save_high_risk_candidate_state(state)
         with high_risk_archive_lock:
             archived = high_risk_archive.get(str(revision_id))
-            if isinstance(archived, dict) and not archived.get("wiki_removed"):
+            if (
+                isinstance(archived, dict)
+                and not archived.get("wiki_removed")
+                and not archived.get("false_positive_at")
+            ):
                 posted = _candidate_posted_record(revision_id)
                 posted_status = posted.get("status") if posted else None
                 if posted_status and high_risk_action(posted)[0] is not None:
@@ -19249,7 +19261,7 @@ def apply_wiki_false_positive(revid, actor):
     revision_id = int(revid)
     key = str(revision_id)
 
-    record, availability = get_high_risk_false_positive_record(revision_id)
+    record, availability = get_high_risk_false_positive_record(revision_id, allow_wiki_only=True)
     if availability == "expired":
         raise HighRiskFalsePositiveExpired(
             "O prazo de 7 dias para marcar este falso positivo expirou"
@@ -19257,39 +19269,47 @@ def apply_wiki_false_positive(revid, actor):
     if availability != "available" or not record:
         raise RuntimeError("Não encontrei os dados deste alerta de alto risco")
 
-    with posted_edits_lock:
-        live = posted_edits.get(key)
-        if not isinstance(live, dict):
+    with high_risk_archive_lock, posted_edits_lock:
+        archived = high_risk_archive.get(key)
+        if not isinstance(archived, dict) or archived.get("wiki_removed"):
             raise RuntimeError("Alerta indisponível; tente novamente")
-        if live.get("alert_kind", "normal") != "normal":
-            raise RuntimeError("Falso positivo só pode ser marcado em alertas do detector")
-        if live.get("false_positive_at") or live.get("status") == "false_positive":
-            raise RuntimeError("Este alerta já está marcado como falso positivo")
-        if live.get("status") not in (None, "pending", "manual_clean"):
-            raise RuntimeError("Este alerta já foi resolvido")
+        live = posted_edits.get(key)
+        sources = (archived,) if live is None else (archived, live)
+        for source in sources:
+            if source.get("alert_kind", "normal") != "normal":
+                raise RuntimeError("Falso positivo só pode ser marcado em alertas do detector")
+            if source.get("false_positive_at") or source.get("status") == "false_positive":
+                raise RuntimeError("Este alerta já está marcado como falso positivo")
+            if source.get("status") not in (None, "pending", "manual_clean", "verification_inconclusive"):
+                raise RuntimeError("Este alerta já foi resolvido")
 
-        if live.get("status") != "manual_clean":
-            live["status"] = "false_positive"
-        live["false_positive_at"] = time.time()
-        live["false_positive_by"] = actor
-        live["reply_markup"] = reply_markup_without_resolution_buttons(
-            live.get("reply_markup"), revision_id
+        marked_at = time.time()
+        record = {**archived, **(live or {})}
+        record["diff_url"] = record.get("diff_url") or (
+            f"https://pt.wikipedia.org/w/index.php?diff={revision_id}"
         )
-        record = dict(live)
+        if live is not None:
+            record["reply_markup"] = reply_markup_without_resolution_buttons(
+                live.get("reply_markup"), revision_id
+            )
+        fp_item = register_false_positive(record, actor)
+        if live is not None:
+            live["reply_markup"] = record["reply_markup"]
+        for source in sources:
+            if source.get("status") != "manual_clean":
+                source["status"] = "false_positive"
+            source["false_positive_at"] = marked_at
+            source["false_positive_by"] = actor
 
-    save_posted_edits()
-    fp_item = register_false_positive(record, actor)
+    save_high_risk_archive()
+    if live is not None:
+        save_posted_edits()
     remove_detection_stat(revision_id)
 
-    # Mantém o arquivo da Wiki sincronizado com o mesmo desfecho.
-    with high_risk_archive_lock:
-        archived = high_risk_archive.get(key)
-        if isinstance(archived, dict):
-            if archived.get("status") != "manual_clean":
-                archived["status"] = "false_positive"
-            archived["false_positive_at"] = record.get("false_positive_at")
-            archived["false_positive_by"] = actor
-    save_high_risk_archive()
+    if not record.get("message_id"):
+        queue_high_risk_manual_refresh(revision_id)
+        print("🏷 Falso positivo registrado pela Wiki:", revision_id, "| por:", actor)
+        return True
 
     success = edit_telegram_message(
         record.get("message_id"),
@@ -20029,7 +20049,7 @@ class ManualReviewHTTPHandler(BaseHTTPRequestHandler):
                 revid = None if reviews is not None else int(payload.get("revid"))
                 if action == "falsepos":
                     record, availability = get_high_risk_false_positive_record(
-                        revid
+                        revid, allow_wiki_only=True
                     )
                     if availability == "expired":
                         return self._html(
