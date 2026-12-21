@@ -1,4 +1,5 @@
 import os
+import tempfile
 import json
 import time
 import queue
@@ -519,39 +520,93 @@ last_patrol_request_at = 0.0
 # UTILIDADES DE ARQUIVO
 # =========================================================
 
+_storage_locks = tuple(threading.RLock() for _ in range(64))
+
+
+def _storage_lock(path):
+    return _storage_locks[hash(os.path.abspath(path)) % len(_storage_locks)]
+
+
+def _validate_state(path, value, template):
+    if isinstance(template, (dict, list)) and not isinstance(value, type(template)):
+        raise ValueError(f"Formato inválido em {path}")
+    schemas = {
+        COMMUNITY_STATS_FILE: ("events", list),
+        WIKI_WRITE_CONTROL_FILE: ("paused", bool),
+        HIGH_RISK_WRITE_CONTROL_FILE: ("paused", bool),
+        FALSE_POSITIVES_FILE: ("items", list),
+        FALSE_NEGATIVES_FILE: ("items", list),
+        DETECTION_STATS_FILE: ("records", list),
+        WIKI_WRITE_QUEUE_FILE: ("pending", list),
+    }
+    if path in schemas:
+        key, kind = schemas[path]
+        if not isinstance(value, dict) or not isinstance(value.get(key), kind):
+            raise ValueError(f"Campo inválido em {path}: {key}")
+
+
+def _sync_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_json(path, data):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        _sync_directory(directory)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _read_state(path, template):
+    with open(path, encoding="utf-8") as src:
+        value = json.load(src)
+    _validate_state(path, value, template)
+    return value
+
+
 def atomic_write_json(path, data):
-    directory = os.path.dirname(path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-
-    temp_file = (
-        f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    )
-
-    with open(temp_file, "w", encoding="utf-8") as file:
-        json.dump(
-            data,
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
-        file.flush()
-        os.fsync(file.fileno())
-
-    os.replace(temp_file, path)
+    path = os.fspath(path)
+    with _storage_lock(path):
+        _validate_state(path, data, data)
+        try:
+            previous = _read_state(path, data)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            # posted_edits já tem seu próprio mecanismo de restauração.
+            if path not in (POSTED_EDITS_FILE, POSTED_EDITS_BACKUP_FILE):
+                raise
+            if path == POSTED_EDITS_FILE:
+                _read_state(POSTED_EDITS_BACKUP_FILE, [])
+            os.link(path, path + ".invalid-" + secrets.token_hex(8))
+        else:
+            if path not in (POSTED_EDITS_FILE, POSTED_EDITS_BACKUP_FILE):
+                _replace_json(path + ".bak", previous)
+        _replace_json(path, data)
 
 
 def load_json(path, default):
-    try:
-        if not os.path.exists(path):
+    path = os.fspath(path)
+    with _storage_lock(path):
+        try:
+            return _read_state(path, default)
+        except FileNotFoundError:
             return default
-
-        with open(path, "r", encoding="utf-8") as file:
-            return json.load(file)
-
-    except Exception as e:
-        print("⚠️ Erro ao ler", path, ":", safe_exception(e))
-        return default
+        except (ValueError, OSError) as exc:
+            safe_log(f"Estado ilegível em {path}. Verifique o backup antes de restaurar: {exc}")
+            raise
 
 
 def ensure_storage():
@@ -748,6 +803,10 @@ def safe_log_text(value, max_length=1200):
         text = text[:max_length] + "…[truncado]"
 
     return text
+
+
+def safe_log(message):
+    print(safe_log_text(message), flush=True)
 
 
 def safe_exception(error):
@@ -15232,7 +15291,7 @@ def process_edit_action_callback(callback):
                     current_status,
                     reverter=record.get("reverted_by") if current_status == "reverted" else None
                 )
-                edit_telegram_message(
+                synced = edit_telegram_message(
                     record.get("message_id"),
                     terminal_text,
                     parse_mode="HTML",
@@ -15243,10 +15302,12 @@ def process_edit_action_callback(callback):
                     )
                 )
             except Exception as exc:
+                synced = False
                 safe_log(f"Falha ao sincronizar alerta terminal {revision_id}: {exc}")
             answer_callback_query(
                 callback_id,
-                "Este alerta já foi resolvido; o post foi sincronizado."
+                "Este alerta já foi resolvido; o post foi sincronizado." if synced
+                else "Alerta já resolvido. Não foi possível sincronizar o post."
             )
             return
 
@@ -15511,21 +15572,102 @@ def process_edit_action_callback(callback):
 _account_command_slots = threading.BoundedSemaphore(3)
 
 
-def _process_account_command_async(message):
+def _process_account_command_async(message, pending=None):
     try:
         process_telegram_command(message, from_channel=False)
     except Exception as exc:
-        print("⚠️ Erro inesperado em /conta:", safe_exception(exc))
+        print("⚠️ Erro inesperado em /conta:", safe_exception(exc), pending)
         send_telegram_message(
             "⚠️ Falha temporária ao consultar a conta.",
             chat_id=(message.get("chat") or {}).get("id"),
         )
+    else:
+        if pending:
+            try:
+                _finish_update(pending)
+            except OSError as exc:
+                safe_log(f"Verificar conclusão de /conta em {pending}: {safe_exception(exc)}")
     finally:
         _account_command_slots.release()
 
 
+def _dispatch_update(update, pending):
+    """Retorna True se a thread de /conta assumiu o registro pendente."""
+    callback = update.get("callback_query")
+    if callback:
+        process_edit_action_callback(callback)
+        return False
+
+    message = update.get("message")
+    if message:
+        text = (message.get("text") or "").strip()
+        if text and text.split(maxsplit=1)[0].split("@")[0].lower() == "/conta":
+            if not _account_command_slots.acquire(blocking=False):
+                send_telegram_message(
+                    "⏳ Consultas de conta ocupadas. Aguarde e tente novamente.",
+                    chat_id=(message.get("chat") or {}).get("id"),
+                )
+                return False
+            try:
+                threading.Thread(
+                    target=_process_account_command_async,
+                    args=(message, pending), daemon=True, name="telegram-conta",
+                ).start()
+            except Exception:
+                _account_command_slots.release()
+                raise
+            return True
+        process_telegram_command(message, from_channel=False)
+
+    post = update.get("channel_post")
+    if post and is_target_channel(post.get("chat", {})):
+        process_telegram_command(post, from_channel=True)
+    return False
+
+
+def _telegram_journal():
+    bot_id = TELEGRAM_TOKEN.split(":", 1)[0]
+    directory = data_path("telegram-" + hashlib.sha256(bot_id.encode()).hexdigest()[:16])
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    _sync_directory(DATA_DIR)
+    return directory
+
+
+def _finish_update(pending):
+    _replace_json(os.path.splitext(pending)[0] + ".done", {})
+    os.unlink(pending)
+
+
+def _handle_update(update, directory):
+    uid = int(update["update_id"])
+    pending = os.path.join(directory, f"{uid}.pending")
+    done = os.path.join(directory, f"{uid}.done")
+    if os.path.exists(done):
+        return
+    if os.path.exists(pending):
+        _sync_directory(directory)
+        _read_state(pending, {})
+        safe_log(f"Atualização {uid} já registrada. Verificar {pending} antes de repetir.")
+        return
+    # Não confirmar no polling se a gravação falhar. Não repetir efeitos
+    # externos incertos após queda ou erro no meio de uma ação administrativa.
+    staged = os.path.join(directory, f"{uid}.staged")
+    _replace_json(staged, update)
+    os.replace(staged, pending)
+    _sync_directory(directory)
+    try:
+        if not _dispatch_update(update, pending):
+            _finish_update(pending)
+    except Exception as exc:
+        safe_log(f"Atualização {uid} pendente para revisão em {pending}: {safe_exception(exc)}")
+
+
 def telegram_command_listener():
     offset = None
+    directory = _telegram_journal()
+    for entry in os.listdir(directory):
+        if entry.endswith(".pending"):
+            safe_log(f"Revisar atualização interrompida: {directory}/{entry}")
 
     print("✅ Listener Telegram iniciado.")
 
@@ -15563,59 +15705,15 @@ def telegram_command_listener():
             response.raise_for_status()
             data = response.json()
 
-            for update in data.get(
-                "result",
-                []
-            ):
-                offset = (
-                    update["update_id"]
-                    +
-                    1
-                )
-
-                callback = update.get("callback_query")
-
-                if callback:
-                    process_edit_action_callback(callback)
-                    continue
-
-                message = update.get("message")
-
-                if message:
-                    text = (message.get("text") or "").strip()
-                    is_account = text.split(maxsplit=1)[0].split("@")[0].lower() == "/conta" if text else False
-                    if is_account:
-                        print("📨 /conta recebido:", (message.get("chat") or {}).get("type"),
-                              "chat_id=", (message.get("chat") or {}).get("id"))
-                        if _account_command_slots.acquire(blocking=False):
-                            threading.Thread(
-                                target=_process_account_command_async,
-                                args=(message,), daemon=True,
-                                name="telegram-conta",
-                            ).start()
-                        else:
-                            send_telegram_message(
-                                "⏳ Consultas de conta ocupadas. Aguarde e tente novamente.",
-                                chat_id=(message.get("chat") or {}).get("id"),
-                            )
-                    else:
-                        process_telegram_command(message, from_channel=False)
-
-                channel_post = update.get(
-                    "channel_post"
-                )
-
-                if channel_post:
-                    chat = channel_post.get(
-                        "chat",
-                        {}
-                    )
-
-                    if is_target_channel(chat):
-                        process_telegram_command(
-                            channel_post,
-                            from_channel=True
-                        )
+            if not data.get("ok"):
+                raise RuntimeError("Telegram não confirmou getUpdates")
+            if offset is not None:
+                for entry in os.listdir(directory):
+                    if entry.endswith(".done") and entry[:-5].isdigit() and int(entry[:-5]) < offset:
+                        os.unlink(os.path.join(directory, entry))
+            for update in data.get("result", []):
+                _handle_update(update, directory)
+                offset = int(update["update_id"]) + 1
 
         except Exception as e:
             print(
@@ -20111,6 +20209,26 @@ def manual_review_http_server():
     except Exception as exc:
         print("❌ Servidor OAuth:", safe_exception(exc))
 
+def _supervise_worker(name, target):
+    delay = 2
+    while True:
+        started = time.monotonic()
+        try:
+            target()
+            if name == "copyvio-worker" and (
+                not COPYVIO_BRAVE_KEY or COPYVIO_MODE not in {"shadow", "publish"}
+            ):
+                return
+            safe_log(f"Serviço {name} encerrou inesperadamente.")
+        except Exception as exc:
+            safe_log(f"Serviço {name} falhou: {safe_exception(exc)}")
+        if time.monotonic() - started >= 300:
+            delay = 2
+        safe_log(f"Reiniciando {name} em {delay}s")
+        time.sleep(delay)
+        delay = min(delay * 2, 300)
+
+
 def main():
     print("========================================")
     print("Detector de vandalismo ptwiki")
@@ -20226,6 +20344,7 @@ def main():
     )
 
     threads = [
+        ("wiki-write", wiki_write_queue_worker),
         ("telegram-sender", telegram_sender),
         ("analysis-worker", analysis_worker),
         ("copyvio-worker", copyvio_worker),
@@ -20253,7 +20372,8 @@ def main():
 
     for name, target in threads:
         threading.Thread(
-            target=target,
+            target=_supervise_worker,
+            args=(name, target),
             daemon=True,
             name=name
         ).start()
@@ -20272,6 +20392,5 @@ def main():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=wiki_write_queue_worker, daemon=True).start()
     main()
 
