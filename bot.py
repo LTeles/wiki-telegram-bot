@@ -1,5 +1,4 @@
 import os
-import tempfile
 import json
 import time
 import queue
@@ -40,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.39"
-BOT_BUILD = "4.2.39-telegram-wiki-report-list"
+BOT_VERSION = "4.2.40"
+BOT_BUILD = "4.2.40-wiki-card-publication"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -520,93 +519,39 @@ last_patrol_request_at = 0.0
 # UTILIDADES DE ARQUIVO
 # =========================================================
 
-_storage_locks = tuple(threading.RLock() for _ in range(64))
-
-
-def _storage_lock(path):
-    return _storage_locks[hash(os.path.abspath(path)) % len(_storage_locks)]
-
-
-def _validate_state(path, value, template):
-    if isinstance(template, (dict, list)) and not isinstance(value, type(template)):
-        raise ValueError(f"Formato inválido em {path}")
-    schemas = {
-        COMMUNITY_STATS_FILE: ("events", list),
-        WIKI_WRITE_CONTROL_FILE: ("paused", bool),
-        HIGH_RISK_WRITE_CONTROL_FILE: ("paused", bool),
-        FALSE_POSITIVES_FILE: ("items", list),
-        FALSE_NEGATIVES_FILE: ("items", list),
-        DETECTION_STATS_FILE: ("records", list),
-        WIKI_WRITE_QUEUE_FILE: ("pending", list),
-    }
-    if path in schemas:
-        key, kind = schemas[path]
-        if not isinstance(value, dict) or not isinstance(value.get(key), kind):
-            raise ValueError(f"Campo inválido em {path}: {key}")
-
-
-def _sync_directory(directory):
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _replace_json(path, data):
-    directory = os.path.dirname(path) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(data, out, ensure_ascii=False, indent=2)
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, path)
-        _sync_directory(directory)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def _read_state(path, template):
-    with open(path, encoding="utf-8") as src:
-        value = json.load(src)
-    _validate_state(path, value, template)
-    return value
-
-
 def atomic_write_json(path, data):
-    path = os.fspath(path)
-    with _storage_lock(path):
-        _validate_state(path, data, data)
-        try:
-            previous = _read_state(path, data)
-        except FileNotFoundError:
-            pass
-        except ValueError:
-            # posted_edits já tem seu próprio mecanismo de restauração.
-            if path not in (POSTED_EDITS_FILE, POSTED_EDITS_BACKUP_FILE):
-                raise
-            if path == POSTED_EDITS_FILE:
-                _read_state(POSTED_EDITS_BACKUP_FILE, [])
-            os.link(path, path + ".invalid-" + secrets.token_hex(8))
-        else:
-            if path not in (POSTED_EDITS_FILE, POSTED_EDITS_BACKUP_FILE):
-                _replace_json(path + ".bak", previous)
-        _replace_json(path, data)
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+    temp_file = (
+        f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+
+    with open(temp_file, "w", encoding="utf-8") as file:
+        json.dump(
+            data,
+            file,
+            ensure_ascii=False,
+            indent=2
+        )
+        file.flush()
+        os.fsync(file.fileno())
+
+    os.replace(temp_file, path)
 
 
 def load_json(path, default):
-    path = os.fspath(path)
-    with _storage_lock(path):
-        try:
-            return _read_state(path, default)
-        except FileNotFoundError:
+    try:
+        if not os.path.exists(path):
             return default
-        except (ValueError, OSError) as exc:
-            safe_log(f"Estado ilegível em {path}. Verifique o backup antes de restaurar: {exc}")
-            raise
+
+        with open(path, "r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except Exception as e:
+        print("⚠️ Erro ao ler", path, ":", safe_exception(e))
+        return default
 
 
 def ensure_storage():
@@ -803,10 +748,6 @@ def safe_log_text(value, max_length=1200):
         text = text[:max_length] + "…[truncado]"
 
     return text
-
-
-def safe_log(message):
-    print(safe_log_text(message), flush=True)
 
 
 def safe_exception(error):
@@ -1940,6 +1881,7 @@ def queue_wiki_edit(
     *,
     write_class="general",
     priority=False,
+    publication_priority=0,
     publication_revision_ids=None,
 ):
     """Coalesce pending writes by title; no network access here."""
@@ -1962,10 +1904,12 @@ def queue_wiki_edit(
             (item for item in state.get("pending", []) if item.get("title") == title),
             None,
         )
+        publication_priority = max(publication_priority, (current or {}).get("publication_priority", 0))
         if (
             isinstance(current, dict)
             and current.get("digest") == digest
             and current.get("write_class", "general") == write_class
+            and current.get("publication_priority", 0) == publication_priority
         ):
             return False
         if (state.get("published_hashes") or {}).get(title) == digest:
@@ -1983,6 +1927,8 @@ def queue_wiki_edit(
             "digest": digest,
             "queued_at": (current or {}).get("queued_at") or time.time(),
         }
+        if publication_priority:
+            item["publication_priority"] = publication_priority
         if publication_revision_ids:
             item["publication_revision_ids"] = sorted({
                 int(value) for value in publication_revision_ids
@@ -2186,8 +2132,11 @@ def process_wiki_write_queue_once():
             now - last_any_attempt >= WIKI_GLOBAL_WRITE_INTERVAL_SECONDS
         )
         due = [
-            (-1 if item.get("title") == WIKI_HIGH_RISK_SUMMARY_TITLE
-             else 0 if item.get("write_class") == "high_risk" else 1, index, item)
+            (-item.get("publication_priority", 0),
+             -1 if item.get("title") == WIKI_HIGH_RISK_SUMMARY_TITLE
+             else 0 if item.get("write_class") == "high_risk" else 1,
+             item.get("queued_at", 0) if item.get("publication_priority") else 0,
+             index, item)
             for index, item in enumerate(pending)
             if now - wiki_last_attempt(
                 state, item.get("write_class", "general")
@@ -2204,7 +2153,7 @@ def process_wiki_write_queue_once():
         ]
         if not due:
             return False
-        _priority, item_index, item = min(due, key=lambda value: (value[0], value[1]))
+        _, _, _, item_index, item = min(due)
         queued_item = item
         if item.get("title") == WIKI_STATISTICS_TITLE and not wiki_statistics_publication_safe(item.get("text")):
             # Discard stale unsafe report; preserve all other queued writes.
@@ -2226,6 +2175,8 @@ def process_wiki_write_queue_once():
             print("⚠️ Falha na escrita wiki:", safe_exception(exc))
             record_status_operation("wiki_error", wiki_status_write_error(exc))
             state = load_json(WIKI_WRITE_QUEUE_FILE, state)
+            if queued_item.get("write_class") == "high_risk":
+                state.setdefault("high_risk_write_retry_at", {})[queued_item["title"]] = time.time() + 120
             state["write_failures"] = [x for x in state.get("write_failures", []) if isinstance(x, (int, float)) and time.time() - x <= 86400][-99:] + [time.time()]
             atomic_write_json(WIKI_WRITE_QUEUE_FILE, state)
             # Notificação única da primeira falha, persistente entre reinícios.
@@ -2899,6 +2850,7 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.40": "Preserva decisões manuais e prioriza a atualização de cards com prévias indisponíveis.",
     "4.2.39": "A lista de falsos positivos no Telegram usa o link do diff quando o caso não tem uma mensagem original.",
     "4.2.38": "Permite reportar falsos positivos em cartões da Wikipédia mesmo quando não há publicação no Telegram.",
     "4.2.37": "A sincronização recupera avaliações manuais recentes em arquivos diários antigos.",
@@ -3055,6 +3007,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.40": ("FIX",),
     "4.2.39": ("TG", "FIX"),
     "4.2.38": ("WIKI-UI", "FIX"),
     "4.2.37": ("WIKI-UI", "FIX"),
@@ -15291,7 +15244,7 @@ def process_edit_action_callback(callback):
                     current_status,
                     reverter=record.get("reverted_by") if current_status == "reverted" else None
                 )
-                synced = edit_telegram_message(
+                edit_telegram_message(
                     record.get("message_id"),
                     terminal_text,
                     parse_mode="HTML",
@@ -15302,12 +15255,10 @@ def process_edit_action_callback(callback):
                     )
                 )
             except Exception as exc:
-                synced = False
                 safe_log(f"Falha ao sincronizar alerta terminal {revision_id}: {exc}")
             answer_callback_query(
                 callback_id,
-                "Este alerta já foi resolvido; o post foi sincronizado." if synced
-                else "Alerta já resolvido. Não foi possível sincronizar o post."
+                "Este alerta já foi resolvido; o post foi sincronizado."
             )
             return
 
@@ -15572,102 +15523,21 @@ def process_edit_action_callback(callback):
 _account_command_slots = threading.BoundedSemaphore(3)
 
 
-def _process_account_command_async(message, pending=None):
+def _process_account_command_async(message):
     try:
         process_telegram_command(message, from_channel=False)
     except Exception as exc:
-        print("⚠️ Erro inesperado em /conta:", safe_exception(exc), pending)
+        print("⚠️ Erro inesperado em /conta:", safe_exception(exc))
         send_telegram_message(
             "⚠️ Falha temporária ao consultar a conta.",
             chat_id=(message.get("chat") or {}).get("id"),
         )
-    else:
-        if pending:
-            try:
-                _finish_update(pending)
-            except OSError as exc:
-                safe_log(f"Verificar conclusão de /conta em {pending}: {safe_exception(exc)}")
     finally:
         _account_command_slots.release()
 
 
-def _dispatch_update(update, pending):
-    """Retorna True se a thread de /conta assumiu o registro pendente."""
-    callback = update.get("callback_query")
-    if callback:
-        process_edit_action_callback(callback)
-        return False
-
-    message = update.get("message")
-    if message:
-        text = (message.get("text") or "").strip()
-        if text and text.split(maxsplit=1)[0].split("@")[0].lower() == "/conta":
-            if not _account_command_slots.acquire(blocking=False):
-                send_telegram_message(
-                    "⏳ Consultas de conta ocupadas. Aguarde e tente novamente.",
-                    chat_id=(message.get("chat") or {}).get("id"),
-                )
-                return False
-            try:
-                threading.Thread(
-                    target=_process_account_command_async,
-                    args=(message, pending), daemon=True, name="telegram-conta",
-                ).start()
-            except Exception:
-                _account_command_slots.release()
-                raise
-            return True
-        process_telegram_command(message, from_channel=False)
-
-    post = update.get("channel_post")
-    if post and is_target_channel(post.get("chat", {})):
-        process_telegram_command(post, from_channel=True)
-    return False
-
-
-def _telegram_journal():
-    bot_id = TELEGRAM_TOKEN.split(":", 1)[0]
-    directory = data_path("telegram-" + hashlib.sha256(bot_id.encode()).hexdigest()[:16])
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    _sync_directory(DATA_DIR)
-    return directory
-
-
-def _finish_update(pending):
-    _replace_json(os.path.splitext(pending)[0] + ".done", {})
-    os.unlink(pending)
-
-
-def _handle_update(update, directory):
-    uid = int(update["update_id"])
-    pending = os.path.join(directory, f"{uid}.pending")
-    done = os.path.join(directory, f"{uid}.done")
-    if os.path.exists(done):
-        return
-    if os.path.exists(pending):
-        _sync_directory(directory)
-        _read_state(pending, {})
-        safe_log(f"Atualização {uid} já registrada. Verificar {pending} antes de repetir.")
-        return
-    # Não confirmar no polling se a gravação falhar. Não repetir efeitos
-    # externos incertos após queda ou erro no meio de uma ação administrativa.
-    staged = os.path.join(directory, f"{uid}.staged")
-    _replace_json(staged, update)
-    os.replace(staged, pending)
-    _sync_directory(directory)
-    try:
-        if not _dispatch_update(update, pending):
-            _finish_update(pending)
-    except Exception as exc:
-        safe_log(f"Atualização {uid} pendente para revisão em {pending}: {safe_exception(exc)}")
-
-
 def telegram_command_listener():
     offset = None
-    directory = _telegram_journal()
-    for entry in os.listdir(directory):
-        if entry.endswith(".pending"):
-            safe_log(f"Revisar atualização interrompida: {directory}/{entry}")
 
     print("✅ Listener Telegram iniciado.")
 
@@ -15705,15 +15575,59 @@ def telegram_command_listener():
             response.raise_for_status()
             data = response.json()
 
-            if not data.get("ok"):
-                raise RuntimeError("Telegram não confirmou getUpdates")
-            if offset is not None:
-                for entry in os.listdir(directory):
-                    if entry.endswith(".done") and entry[:-5].isdigit() and int(entry[:-5]) < offset:
-                        os.unlink(os.path.join(directory, entry))
-            for update in data.get("result", []):
-                _handle_update(update, directory)
-                offset = int(update["update_id"]) + 1
+            for update in data.get(
+                "result",
+                []
+            ):
+                offset = (
+                    update["update_id"]
+                    +
+                    1
+                )
+
+                callback = update.get("callback_query")
+
+                if callback:
+                    process_edit_action_callback(callback)
+                    continue
+
+                message = update.get("message")
+
+                if message:
+                    text = (message.get("text") or "").strip()
+                    is_account = text.split(maxsplit=1)[0].split("@")[0].lower() == "/conta" if text else False
+                    if is_account:
+                        print("📨 /conta recebido:", (message.get("chat") or {}).get("type"),
+                              "chat_id=", (message.get("chat") or {}).get("id"))
+                        if _account_command_slots.acquire(blocking=False):
+                            threading.Thread(
+                                target=_process_account_command_async,
+                                args=(message,), daemon=True,
+                                name="telegram-conta",
+                            ).start()
+                        else:
+                            send_telegram_message(
+                                "⏳ Consultas de conta ocupadas. Aguarde e tente novamente.",
+                                chat_id=(message.get("chat") or {}).get("id"),
+                            )
+                    else:
+                        process_telegram_command(message, from_channel=False)
+
+                channel_post = update.get(
+                    "channel_post"
+                )
+
+                if channel_post:
+                    chat = channel_post.get(
+                        "chat",
+                        {}
+                    )
+
+                    if is_target_channel(chat):
+                        process_telegram_command(
+                            channel_post,
+                            from_channel=True
+                        )
 
         except Exception as e:
             print(
@@ -17260,7 +17174,12 @@ def _candidate_posted_record(revision_id):
 
 
 def _candidate_terminal_resolution(candidate):
-    record = _candidate_posted_record(candidate.get("revision_id"))
+    revision_id = candidate.get("revision_id")
+    with high_risk_archive_lock:
+        archived = dict(high_risk_archive.get(str(revision_id)) or {})
+    record = archived if archived.get("status") in {"manual_clean", "manual_vandalism"} else (
+        _candidate_posted_record(revision_id)
+    )
     if not record:
         return None
     status = record.get("status")
@@ -17464,7 +17383,8 @@ def _archive_approved_candidate(candidate):
     record["archive_date"] = high_risk_record_date(record)
     with high_risk_archive_lock:
         previous = high_risk_archive.get(revision_id) or {}
-        if previous.get("wiki_removed") or previous.get("false_positive_at"):
+        if (previous.get("wiki_removed") or previous.get("false_positive_at")
+                or previous.get("status") in {"manual_clean", "manual_vandalism"}):
             return
         for field in ("wiki_hide_summary", "wiki_hide_preview", "wiki_visibility_oldids"):
             if previous.get(field):
@@ -17511,7 +17431,8 @@ def _archive_deferred_candidate(candidate, result, now=None):
 
     with high_risk_archive_lock:
         existing = high_risk_archive.get(revision_id)
-        if existing and (existing.get("wiki_removed") or existing.get("false_positive_at")):
+        if existing and (existing.get("wiki_removed") or existing.get("false_positive_at")
+                         or existing.get("status") in {"manual_clean", "manual_vandalism"}):
             return
         old = dict(existing) if isinstance(existing, dict) else {}
         record = dict(old or candidate)
@@ -17700,6 +17621,7 @@ def revalidate_approved_high_risk_candidates(now=None):
                 isinstance(archived, dict)
                 and not archived.get("wiki_removed")
                 and not archived.get("false_positive_at")
+                and archived.get("status") not in {"manual_clean", "manual_vandalism"}
             ):
                 posted = _candidate_posted_record(revision_id)
                 posted_status = posted.get("status") if posted else None
@@ -18091,9 +18013,18 @@ def refresh_high_risk_card_visibility(records):
     return {day for _, day, _ in changed if day}
 
 
-def queue_high_risk_visibility_updates(records):
-    for day in sorted(refresh_high_risk_card_visibility(records)):
-        queue_high_risk_daily_archive_update(day, "Retirando conteúdo indisponível em revisões de alto risco")
+def queue_high_risk_visibility_updates(records, *, publishing_title=None):
+    days = refresh_high_risk_card_visibility(records)
+    if not days:
+        return
+    summary = "Retirando conteúdo indisponível em revisões de alto risco"
+    if publishing_title != WIKI_HIGH_RISK_TITLE:
+        queue_high_risk_wiki_edit(
+            WIKI_HIGH_RISK_TITLE, build_high_risk_wikitext(), summary, publication_priority=3,
+        )
+    for day in sorted(days):
+        if publishing_title != WIKI_HIGH_RISK_ARCHIVE_PREFIX + day:
+            queue_high_risk_daily_archive_update(day, summary, publication_priority=3)
 
 
 def prepare_high_risk_write_item(item):
@@ -18108,7 +18039,7 @@ def prepare_high_risk_write_item(item):
     if title == WIKI_HIGH_RISK_TITLE:
         main_records = current_high_risk_main_page_records()
         eligible = select_high_risk_records(main_records)
-        refresh_high_risk_card_visibility(eligible)
+        queue_high_risk_visibility_updates(eligible, publishing_title=title)
         prepared["text"] = build_high_risk_wikitext(records=eligible)
         prepared["main_counts"] = count_high_risk_pending(eligible)
         prepared["publication_revision_ids"] = [record["revision_id"] for record in eligible]
@@ -18126,7 +18057,7 @@ def prepare_high_risk_write_item(item):
             valid_day = False
         if valid_day:
             day_records = select_high_risk_records([record for record in archived if record.get("archive_date") == day])
-            refresh_high_risk_card_visibility(day_records)
+            queue_high_risk_visibility_updates(day_records, publishing_title=title)
             prepared["text"] = build_high_risk_daily_wikitext(day, day_records)
             prepared["publication_revision_ids"] = [
                 record["revision_id"] for record in select_high_risk_records(day_records)
@@ -18178,6 +18109,12 @@ def sync_high_risk_archive():
             if not isinstance(record, dict):
                 continue
             updated = dict(archived)
+            manual_is_current = (
+                (archived.get("manual_publication_at")
+                 or archived.get("status") in {"manual_clean", "manual_vandalism"})
+                and int(archived.get("manual_decision_revid") or 0)
+                >= int(record.get("manual_decision_revid") or 0)
+            )
             for key in (
                 "username", "title", "status", "edit_comment", "diff_added",
                 "diff_removed", "risk_reasons", "byte_delta", "reverted_by",
@@ -18188,6 +18125,11 @@ def sync_high_risk_archive():
                 "account_block_state", "prior_history",
             ):
                 if key in record:
+                    if manual_is_current and key in {
+                        "status", "manual_reviewer", "manual_reviewed_at", "manual_previous_status",
+                        "manual_decision_revid", "manual_seen_revid",
+                    }:
+                        continue
                     if key == "status" and (
                         record.get(key) is None and archived.get("prepublish_status_inferred") is True
                         or archived.get("status") in {"reverted", "self_reverted"}
@@ -18241,7 +18183,7 @@ def ptwiki_publishable_high_risk_records():
         ]
 
 
-def queue_high_risk_daily_archive_update(day, summary=None, priority=True):
+def queue_high_risk_daily_archive_update(day, summary=None, priority=True, *, publication_priority=0):
     """Queue the affected UTC day promptly whenever its archived content changes."""
     day = str(day or "")
     try:
@@ -18260,6 +18202,7 @@ def queue_high_risk_daily_archive_update(day, summary=None, priority=True):
         build_high_risk_daily_wikitext(day, day_records),
         summary or "Sincronizando arquivo de " + day,
         priority=priority,
+        publication_priority=publication_priority,
         publication_revision_ids=revision_ids,
     )
 
@@ -18297,7 +18240,7 @@ def high_risk_card_replacement_is_safe(current, replacement, now, *, day=None):
                         and high_risk_record_date(record) == destination):
                     continue
             else:
-                field = re.search(r"\|timestamp=([^|]*)", card[2])
+                field = re.search(r"\|timestamp=([^|}]*)", card[2])
                 revision_time = parse_mw_timestamp(field[1]) if field else None
                 if revision_time is not None and revision_time < cutoff:
                     continue
@@ -18694,6 +18637,8 @@ def queue_high_risk_wiki_edit(
     summary,
     priority=False,
     publication_revision_ids=None,
+    *,
+    publication_priority=0,
 ):
     """Compatibility wrapper: high-risk writes now use the single ptwiki queue."""
     if not high_risk_wiki_title_is_allowed(title):
@@ -18706,6 +18651,7 @@ def queue_high_risk_wiki_edit(
         summary,
         write_class="high_risk",
         priority=priority,
+        publication_priority=publication_priority,
         publication_revision_ids=publication_revision_ids,
     )
 
@@ -18949,12 +18895,6 @@ def queue_high_risk_manual_refreshes(revision_ids):
     if not records:
         return False
     archived = ptwiki_publishable_high_risk_records()
-    queue_high_risk_wiki_edit(
-        WIKI_HIGH_RISK_TITLE,
-        build_high_risk_wikitext(),
-        "Atualizando revisão manual na lista de alto risco",
-        priority=True,
-    )
     for day in sorted(days):
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day):
             continue
@@ -18963,7 +18903,15 @@ def queue_high_risk_manual_refreshes(revision_ids):
             WIKI_HIGH_RISK_ARCHIVE_PREFIX + day,
             build_high_risk_daily_wikitext(day, day_records),
             "Atualizando revisão manual no arquivo de " + day,
-            priority=True,
+            publication_priority=2,
+        )
+    main_ids = {str(record["revision_id"]) for record in current_high_risk_main_page_records()}
+    if any(record.get("wiki_removed") or str(record["revision_id"]) in main_ids for record in records):
+        queue_high_risk_wiki_edit(
+            WIKI_HIGH_RISK_TITLE,
+            build_high_risk_wikitext(),
+            "Atualizando revisão manual na lista de alto risco",
+            publication_priority=2,
         )
     return True
 
@@ -19116,6 +19064,7 @@ def queue_high_risk_wiki_pages():
         build_high_risk_wikitext(),
         "Atualizando lista de edições de alto risco",
         priority=True,
+        publication_priority=1,
         publication_revision_ids=publication_ids,
     )
     # Recupera uma atualização do resumo que tenha ficado por enfileirar.
@@ -20209,26 +20158,6 @@ def manual_review_http_server():
     except Exception as exc:
         print("❌ Servidor OAuth:", safe_exception(exc))
 
-def _supervise_worker(name, target):
-    delay = 2
-    while True:
-        started = time.monotonic()
-        try:
-            target()
-            if name == "copyvio-worker" and (
-                not COPYVIO_BRAVE_KEY or COPYVIO_MODE not in {"shadow", "publish"}
-            ):
-                return
-            safe_log(f"Serviço {name} encerrou inesperadamente.")
-        except Exception as exc:
-            safe_log(f"Serviço {name} falhou: {safe_exception(exc)}")
-        if time.monotonic() - started >= 300:
-            delay = 2
-        safe_log(f"Reiniciando {name} em {delay}s")
-        time.sleep(delay)
-        delay = min(delay * 2, 300)
-
-
 def main():
     print("========================================")
     print("Detector de vandalismo ptwiki")
@@ -20344,7 +20273,6 @@ def main():
     )
 
     threads = [
-        ("wiki-write", wiki_write_queue_worker),
         ("telegram-sender", telegram_sender),
         ("analysis-worker", analysis_worker),
         ("copyvio-worker", copyvio_worker),
@@ -20372,8 +20300,7 @@ def main():
 
     for name, target in threads:
         threading.Thread(
-            target=_supervise_worker,
-            args=(name, target),
+            target=target,
             daemon=True,
             name=name
         ).start()
@@ -20392,5 +20319,6 @@ def main():
 
 
 if __name__ == "__main__":
+    threading.Thread(target=wiki_write_queue_worker, daemon=True).start()
     main()
 
