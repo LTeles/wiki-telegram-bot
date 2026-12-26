@@ -39,8 +39,8 @@ def data_path(filename):
 # CONFIGURAÇÃO
 # =========================================================
 
-BOT_VERSION = "4.2.40"
-BOT_BUILD = "4.2.40-wiki-card-publication"
+BOT_VERSION = "4.2.41"
+BOT_BUILD = "4.2.41-telegram-assessment"
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHANNEL = os.environ.get("TELEGRAM_CHANNEL_ID", "@ptwiki")
@@ -213,6 +213,7 @@ WIKI_MONTHLY_REPORT_PREFIX = "Usuário:TelesGramBot/Relatórios/Mensal/"
 
 REVERT_RISK_THRESHOLD = 0.25
 VANDALISM_THRESHOLD = 0.50
+TELEGRAM_TRIAGE_MIN_CONFIDENCE = 0.95
 MAX_DIFF_CHARS = 6000
 
 MAX_ACCOUNT_AGE_DAYS = 60
@@ -1275,30 +1276,46 @@ def mark_false_positive_fixed(revision_id, actor):
     return result, "resolved"
 
 
+def telegram_risk_value(risk):
+    percentage = round(risk * 100)
+    if risk >= 0.95:
+        return f"{percentage}% 🔴"
+    if risk >= 0.85:
+        return f"{percentage}% 🟡" if percentage < 95 else "<95% 🟡"
+    return f"{percentage}% 🟢" if percentage < 85 else "<85% 🟢"
+
+
+def telegram_triage_meets_threshold(cope_b):
+    if not isinstance(cope_b, dict) or cope_b.get("label") not in ("0", "1"):
+        return False
+    try:
+        return TELEGRAM_TRIAGE_MIN_CONFIDENCE <= float(cope_b["confidence"]) <= 1.0
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def telegram_assessment_html(revert_risk, cope_b, risk_text="", prior_history=None):
     lines = [risk_text] if risk_text else []
     if revert_risk is not None:
         try:
-            percentage = round(float(revert_risk) * 100)
-            lines.append(f"📊 <b>Risco de reversão:</b> {percentage}%")
+            risk_value = html.escape(telegram_risk_value(float(revert_risk)))
+            lines.append(f"📊 <b>Risco de erro:</b> {risk_value}")
         except (TypeError, ValueError, OverflowError):
             pass
 
-    if isinstance(cope_b, dict) and cope_b.get("label") in ("0", "1"):
-        classification = (
-            "⚠️ Vandalismo identificado"
-            if cope_b["label"] == "1"
-            else "🆗 Vandalismo <b>não</b> identificado"
-        )
-        lines.append(f"🔎 <b>Triagem pela IA:</b> {classification}")
-        try:
-            confidence = round(float(cope_b.get("confidence")) * 100)
-            lines.append(f"<b>Confiança na triagem:</b> {confidence}%")
-        except (TypeError, ValueError, OverflowError):
-            pass
+    if cope_b is not None:
+        classification = "Indisponível"
+        if telegram_triage_meets_threshold(cope_b):
+            classification = (
+                "⚠️ Vandalismo identificado"
+                if cope_b["label"] == "1"
+                else "🆗 Vandalismo <b>não</b> identificado"
+            )
+        lines.append(f"🔎 <b>Triagem da IA:</b> {classification}")
 
-    if prior_history in ("Sim", "Não", "Indisponível"):
-        lines.append(f"📋 <b>Bloqueio ou aviso prévio?</b> {prior_history}")
+    history_label = {"Sim": "Sim ⚠️", "Não": "Não 🆗", "Indisponível": "Indisponível"}.get(prior_history)
+    if history_label:
+        lines.append(f"📋 <b>Bloqueio ou aviso prévio?</b> {history_label}")
     return "\n".join(lines)
 
 
@@ -2850,6 +2867,13 @@ def build_wiki_observations_wikitext():
 
 # Histórico explícito: nunca inferir notas de versões anteriores.
 WIKI_RELEASE_NOTES = {
+    "4.2.41": (
+        "No Telegram, a linha Triagem da IA mostra o resultado a partir de 95% de confiança e "
+        "exibe Indisponível abaixo desse limite, com publicação normal do alerta e sem mostrar "
+        "o percentual de confiança. Risco de erro ganha círculos coloridos por faixa, "
+        "e o histórico de bloqueio ou aviso prévio mostra Sim ⚠️ ou Não 🆗. "
+        "O link do registro de bloqueios passa a aceitar o prefixo Usuária."
+    ),
     "4.2.40": "Preserva decisões manuais e prioriza a atualização de cards com prévias indisponíveis.",
     "4.2.39": "A lista de falsos positivos no Telegram usa o link do diff quando o caso não tem uma mensagem original.",
     "4.2.38": "Permite reportar falsos positivos em cartões da Wikipédia mesmo quando não há publicação no Telegram.",
@@ -3007,6 +3031,7 @@ def fetch_wiki_page_wikitext(title):
 
 
 WIKI_RELEASE_CATEGORIES = {
+    "4.2.41": ("TG", "FIX"),
     "4.2.40": ("FIX",),
     "4.2.39": ("TG", "FIX"),
     "4.2.38": ("WIKI-UI", "FIX"),
@@ -8562,8 +8587,9 @@ def pending_item_html(item, number=None, score_map=None):
     line1 = f'{prefix}<b>{title}</b> — {username}{pending_kind_label(item)}'
 
     details = []
-    if risk is not None:
-        details.append(f"📊 <b>Risco de reversão:</b> {risk:.0%}")
+    risk_line = telegram_assessment_html(risk, None)
+    if risk_line:
+        details.append(risk_line)
     if score is not None and (risk is None or abs(score - risk) >= 0.005):
         details.append(f"🎯 Score: {score:.0%}")
     details.append(f"⏳ {age}")
@@ -9510,20 +9536,21 @@ def extract_block_target(title):
         return "Desconhecido"
 
     # O título de eventos de bloqueio pode vir localizado pela wiki.
-    # Na ptwiki, além de "Usuário:", alguns eventos podem usar
-    # "Usuário(a):". Removemos qualquer prefixo de namespace antes
-    # de montar o link para evitar "Usuário:Usuário(a):Nome".
+    # Remove o namespace localizado antes de montar o link do registro.
+    title = title.strip()
     for prefix in (
         "Usuário(a):",
         "Usuário:",
+        "Usuária:",
         "Usuario(a):",
         "Usuario:",
+        "Usuaria:",
         "User:"
     ):
         if title.casefold().startswith(prefix.casefold()):
             return title[len(prefix):].strip()
 
-    return title.strip()
+    return title
 
 
 def translate_duration_text(value):
@@ -12513,10 +12540,6 @@ def previous_alert_history(username, revision_timestamp):
 
 
 def format_message(change, result, cope_b=None, prior_history=None):
-    final_score = round(
-        result["score"] * 100
-    )
-
     is_new_page = change.get("type") == "new"
 
     heading = (
@@ -12549,7 +12572,7 @@ def format_message(change, result, cope_b=None, prior_history=None):
             positive_lines.append("🖼 − contém imagem")
 
         risk_line = (
-            f"🧭 Risco heurístico: {final_score}%"
+            f"🧭 Risco heurístico: {html.escape(telegram_risk_value(result['score']))}"
             + (f" (bruto {raw_score}%)" if positive_lines else "")
         )
         if positive_lines:
